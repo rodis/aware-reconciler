@@ -19,8 +19,11 @@ import pytest
 import yaml
 
 from reconciler import app
-from reconciler.core import Cycle
+from reconciler.actions import Services
+from reconciler.adapters.gateway import DryRunMilestones
+from reconciler.core import Cycle, Status, reconcile
 from reconciler.definition import load_definitions
+from reconciler.world import RealWorld
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PROCESSES = ROOT / "processes"
@@ -460,3 +463,100 @@ def test_a_sweep_cannot_outlive_the_gap_to_its_next_firing():
                 f"{spec['startingDeadlineSeconds']}s late, which at a {gap}s interval collides "
                 f"with the next one")
         assert spec["workflowSpec"]["entrypoint"] in templates
+
+
+# --- the whole path, on the real definition ---------------------------------------------------
+
+class _Mailbox:
+    def __init__(self):
+        self.sent = []
+
+    def send(self, *, subject, html, text):
+        self.sent.append(subject)
+
+
+class _Pdf:
+    def __init__(self):
+        self.data = None
+
+    def render(self, *, template_id, data):
+        self.data = data
+        return {"file": "https://example.invalid/invoice.pdf"}
+
+
+class _Labels:
+    def remove(self, *, message_id, label):
+        pass
+
+
+class _Replies:
+    """Satisfies both reply gates and both payment classifications.
+
+    The approving reply is preceded by a "no" carrying the expenses — the interaction the
+    thread-wide read exists for, and the one a unit test cannot show end to end.
+    """
+
+    THREAD = [
+        {"upstream_id": "m0", "body": "no, add the flight\n\nExpenses\nFlight to Zurich | 420\n"},
+        {"upstream_id": "m1", "body": "yes"},
+    ]
+
+    def find(self, signal, cycle, since, milestones):
+        if signal.get("reply"):
+            return {"matched": "gmail", "matched_at": since + 1, "answer": "yes",
+                    "evidence": {"upstream_id": "m1"}, "replied_to": "o1",
+                    "thread_replies": self.THREAD}
+        return {"matched": "classify", "matched_at": since + 1,
+                "evidence": {"upstream_id": "p1"}}
+
+
+def test_an_expense_typed_into_a_reply_reaches_the_rendered_invoice():
+    """Computed line -> approval mail -> a "no" carrying an Expenses block -> "yes" -> total
+    -> the payload CraftMyPDF is actually sent.
+
+    Every piece of this is unit-tested on its own; what this pins is that they are wired to
+    each other through the real `processes/dreamhost_invoice.yml`. The figures are November
+    2026's: 21 weekdays x 784 (98/h x 8h), the cycle sitting at gate ① as dh_invoice_2026_012.
+    """
+    definition = _definition()
+    cycle = Cycle(key="dh_invoice_2026_012", process="dreamhost_invoice", user_id="rods",
+                  opened_at=1796113405,
+                  context={"invoice_number": 12,
+                           "worked_period": {"start": "2026-11-01", "end": "2026-11-30"}})
+    pdf = _Pdf()
+    world = RealWorld(
+        definition,
+        sink=DryRunMilestones(definition),
+        services=Services(mailer=_Mailbox(), pdf=pdf, labels=_Labels()),
+        finders={"gmail": _Replies(), "classify": _Replies()},
+    )
+
+    outcome = reconcile(definition, cycle, {}, world)
+
+    assert outcome.status is Status.COMPLETE
+    items = {item["name"]: item["value"] for item in pdf.data["items"]}
+    assert items["Amount"] == "16,464.00"            # 21 x 784, the computed line
+    assert items["Flight to Zurich"] == "420.00"     # typed into the reply that said "no"
+    assert items["VAT"] == "0.00"                    # appended by the renderer, never a line
+    assert pdf.data["grand_total"] == "16,884.00"
+
+
+def test_the_second_gate_reading_the_same_thread_does_not_bill_the_expense_twice():
+    """Both gates are reply gates, so gate ②'s milestone carries the same `thread_replies`.
+    Only `manual_lines` reads them, and it names WHICH stage's — but the cost of getting that
+    wrong is an invoice that silently overcharges, so it is asserted rather than assumed."""
+    definition = _definition()
+    cycle = Cycle(key="dh_invoice_2026_012", process="dreamhost_invoice", user_id="rods",
+                  opened_at=1796113405,
+                  context={"invoice_number": 12,
+                           "worked_period": {"start": "2026-11-01", "end": "2026-11-30"}})
+    pdf = _Pdf()
+    reconcile(definition, cycle, {}, RealWorld(
+        definition,
+        sink=DryRunMilestones(definition),
+        services=Services(mailer=_Mailbox(), pdf=pdf, labels=_Labels()),
+        finders={"gmail": _Replies(), "classify": _Replies()},
+    ))
+
+    flights = [i for i in pdf.data["items"] if i["name"] == "Flight to Zurich"]
+    assert len(flights) == 1

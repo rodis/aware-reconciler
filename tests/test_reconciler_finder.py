@@ -228,6 +228,37 @@ def test_a_yes_reply_closes_the_gate_and_names_the_mail_it_answered():
     assert f'subject:"{SUBJECT}"' in gmail.asked[0]["q"]
 
 
+def test_the_match_carries_every_reply_in_the_thread_up_to_the_yes():
+    """`lines.from_reply` reads expenses out of replies that did NOT close the gate, so the
+    match has to carry them. Fetching is this side's job — an action re-asking Gmail for a
+    thread the finder already had in hand would put the loop in two places again."""
+    gmail = FakeGmail([
+        _original(),
+        _sent(2400, "no, add the travel", upstream_id="r1"),
+        _sent(2500, "yes", upstream_id="r2"),
+        _sent(2600, "actually one more thing", upstream_id="r3"),
+    ])
+
+    found = SignalFinder(gmail).find(REPLY_SIGNAL, _cycle(), 2000, _requested(SUBJECT))
+
+    # Up to and including the yes. Anything sent AFTER it belongs to the next conversation,
+    # not to the approval this milestone records.
+    assert [r["upstream_id"] for r in found["thread_replies"]] == ["r1", "r2"]
+
+
+def test_another_threads_replies_never_join_the_evidence():
+    """A re-sent request starts a fresh thread, and only the answered one is this cycle's."""
+    gmail = FakeGmail([
+        _original(),
+        _sent(2400, "no, add the travel", thread="t9", upstream_id="other"),
+        _sent(2500, "yes", upstream_id="r2"),
+    ])
+
+    found = SignalFinder(gmail).find(REPLY_SIGNAL, _cycle(), 2000, _requested(SUBJECT))
+
+    assert [r["upstream_id"] for r in found["thread_replies"]] == ["r2"]
+
+
 def test_a_no_or_a_question_leaves_the_gate_open():
     for text in ("No, the days are wrong", "I forgot the travel expense", ""):
         gmail = FakeGmail([_original(), _sent(2500, text)])

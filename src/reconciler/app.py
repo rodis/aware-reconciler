@@ -113,7 +113,9 @@ def mailer_for(options: RunOptions):
 
 
 def services_for(options: RunOptions) -> Services:
-    # `extras` stays unwired: ADR 0012 open question 8 (where manual lines live) is unsettled.
+    # No `extras` service: manual lines are typed into the approval reply and read off the
+    # gate's own milestone by `lines.from_reply`, so there is nothing to wire (ADR 0012's
+    # open question 8, closed 2026-12-08).
     key = os.environ.get("CRAFTMYPDF_API_KEY")
     return Services(mailer=mailer_for(options),
                     pdf=CraftMyPdf(api_key=key) if key else None,

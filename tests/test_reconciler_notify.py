@@ -9,6 +9,7 @@ import json
 import pytest
 
 from reconciler.actions import ActionContext, Services, build_action
+from reconciler.actions.lines import EXPENSES_EXAMPLE
 from reconciler.actions.notify import render_approval
 from reconciler.adapters.gateway import DryRunMilestones, milestone_body
 from reconciler.core import Cycle, Milestone
@@ -58,12 +59,49 @@ def test_the_body_shows_the_period_lines_and_subtotal():
 
 
 def test_the_body_states_the_ordering_contract():
-    """Lines are collected when the gate closes, so the mail must say so — anything added
-    after approval is silently missed, and that is a surprise worth pre-empting."""
+    """Replies sent before the "yes" are read and later ones are not, so the mail says so —
+    the ordering is the one thing a reader cannot infer from the format."""
     _, html, text = render_approval(_july_ctx())
-    assert "Add your lines, then approve." in text
-    assert "Add your lines, then approve." in html
-    assert "void" in text.lower()
+    assert "Add your expenses, then approve." in text
+    assert "Add your expenses, then approve." in html
+    assert "more than once" in text
+    assert "more than once" in html
+
+
+def test_the_mail_prints_the_parsers_own_format_so_the_two_cannot_drift():
+    """`notify` must not re-type the format. An instruction that drifts from the mechanism it
+    describes is worse than no instruction — the rule `approve_hint` already states."""
+    _, html, text = render_approval(_july_ctx())
+    for row in EXPENSES_EXAMPLE.splitlines():
+        assert row in text
+        assert row in html
+
+
+def test_the_pdf_mail_names_expense_rows_that_could_not_be_read():
+    """The dropped row has to surface where the figures are being checked; `lines.from_reply`
+    deliberately does not raise."""
+    recorder = Recorder()
+    milestones = {
+        "manual_lines": Milestone("manual_lines", 1, {
+            "lines": [], "problems": [{"row": "Taxi | 1,234", "reason": "ambiguous"}]}),
+        "total_computed": Milestone("total_computed", 2, {"total": "16464.00"}),
+    }
+    build_action("notify.invoice_ready")(ActionContext(
+        cycle=_cycle(invoice_number=12), milestones=milestones,
+        config={"currency": "USD"}, services=Services(mailer=recorder)))
+
+    assert "could not be read" in recorder.sent[0]["text"]
+    assert "Taxi | 1,234" in recorder.sent[0]["html"]
+
+
+def test_the_pdf_mail_says_nothing_when_every_row_was_read():
+    recorder = Recorder()
+    milestones = {"total_computed": Milestone("total_computed", 2, {"total": "16464.00"})}
+    build_action("notify.invoice_ready")(ActionContext(
+        cycle=_cycle(invoice_number=12), milestones=milestones,
+        config={"currency": "USD"}, services=Services(mailer=recorder)))
+
+    assert "could not be read" not in recorder.sent[0]["text"]
 
 
 def test_a_bonus_invoice_renders_without_computed_lines():

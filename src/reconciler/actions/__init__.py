@@ -22,15 +22,11 @@ logger = logging.getLogger("reconciler.actions")
 _REGISTRY: dict[str, "Action"] = {}
 
 
-class ExtrasSource(Protocol):
-    """Where manually-entered invoice lines come from.
-
-    A port because the answer is deliberately unsettled (ADR 0012 open question 8): the n8n
-    Data Table works today, a Neon table with a dashboard editor is the target, and swapping
-    them must not be a design change.
-    """
-
-    def lines_for(self, cycle: Cycle) -> list[dict]: ...
+# `ExtrasSource` lived here until 2026-12-08 — a port kept open while ADR 0012's open question
+# 8 ("where do manual lines live?") was unsettled. The answer turned out to need no port at
+# all: they live in the mail that approves the draft, so `lines.from_reply` reads them off a
+# milestone the finder already recorded. A port with one never-wired implementation is the
+# smell `finder.NeonEvents` carries a warning about; this one is removed rather than left.
 
 
 class Mailer(Protocol):
@@ -49,7 +45,6 @@ class LabelRemover(Protocol):
 class Services:
     """Ports the impure actions need. Optional so a pure action needs none of them wired."""
 
-    extras: ExtrasSource | None = None
     mailer: Mailer | None = None
     pdf: PdfRenderer | None = None
     labels: LabelRemover | None = None
