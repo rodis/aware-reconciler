@@ -12,6 +12,7 @@ from html import escape
 from typing import Protocol
 
 from reconciler.actions import ActionContext, register_action
+from reconciler.actions.lines import EXPENSES_EXAMPLE
 from reconciler.money import lines_from
 
 logger = logging.getLogger("reconciler.actions.notify")
@@ -57,9 +58,12 @@ def render_approval(ctx: ActionContext) -> tuple[str, str, str]:
         f"Period: {period['start']} to {period['end']}" if period
         else "No worked period — this invoice is manual lines only."
     )
+    # The format is PRINTED FROM THE PARSER'S OWN CONSTANT, never re-typed here — same rule
+    # as `approve_hint` below, and for the same reason: the instruction a human follows and
+    # the code that reads the result back cannot drift if there is only one of them.
     hint = ctx.config.get(
         "extras_hint",
-        "To add an expense or bonus line, add a row before you approve.",
+        "To add an expense, put a section like this anywhere in your reply:",
     )
     # How to approve is CONFIG, not prose: the gate is closed by a reply, and if the
     # accepted answer in the definition ever changes, the mail telling you what to reply must
@@ -90,10 +94,13 @@ def render_approval(ctx: ActionContext) -> tuple[str, str, str]:
         {currency} {_money(subtotal)}</td>
     </tr>
   </table>
-  <p style="margin:16px 0 4px"><strong>Add your lines, then approve.</strong></p>
-  <p style="margin:0;color:#666">{escape(hint)} Expense and bonus lines are collected when
-  you approve, so anything added afterwards will not appear on this invoice — if that
-  happens, void the cycle and re-run it.</p>
+  <p style="margin:16px 0 4px"><strong>Add your expenses, then approve.</strong></p>
+  <p style="margin:0 0 8px;color:#666">{escape(hint)}</p>
+  <pre style="margin:0 0 12px;padding:10px 12px;background:#f6f6f6;border-radius:6px;
+ font-family:ui-monospace,Menlo,monospace;font-size:13px;white-space:pre">{escape(EXPENSES_EXAMPLE)}</pre>
+  <p style="margin:0;color:#666">You can reply more than once — any answer that is not a
+  "yes" leaves this invoice open, so corrections can go in their own mail. Every reply you
+  send <em>before</em> the "yes" is read; anything after it is not.</p>
   <p style="margin:16px 0 0;color:#999;font-size:12px">{escape(approve)} Cycle
   {escape(cycle.key)}.</p>
 </div>"""
@@ -103,12 +110,31 @@ def render_approval(ctx: ActionContext) -> tuple[str, str, str]:
     text = (
         f"Invoice {number}\n{period_line}\n\n{text_rows}\n\n"
         f"  Subtotal: {currency} {_money(subtotal)}\n\n"
-        f"Add your lines, then approve. {hint}\n"
-        "Lines are collected when you approve; anything added afterwards will not appear — "
-        "void and re-run if that happens.\n\n"
+        f"Add your expenses, then approve. {hint}\n\n"
+        + "\n".join(f"  {line}" for line in EXPENSES_EXAMPLE.splitlines()) + "\n\n"
+        "You can reply more than once — any answer that is not a \"yes\" leaves this invoice "
+        "open, so corrections can go in their own mail. Every reply sent before the \"yes\" "
+        "is read; anything after it is not.\n\n"
         f"{approve} Cycle {cycle.key}.\n"
     )
     return subject, html, text
+
+
+def _unread_rows(ctx: ActionContext) -> str:
+    """One line naming the expense rows that would not parse, or "" when there were none.
+
+    Surfaced HERE rather than raised in `lines.from_reply`, because a raise inside an `act`
+    ends the pass and stalls the invoice indistinguishably from waiting. This is the moment
+    the figures are being checked anyway, so it is where a dropped row has to be visible.
+    """
+    problems = [p for milestone in ctx.milestones.values()
+                for p in (milestone.payload.get("problems") or [])]
+    if not problems:
+        return ""
+    rows = "; ".join(f"{p.get('row', '?')!r} ({p.get('reason', 'unreadable')})"
+                     for p in problems)
+    return (f"{len(problems)} expense row(s) could not be read and are NOT on this "
+            f"invoice: {rows}")
 
 
 @register_action("notify.invoice_ready")
@@ -140,9 +166,11 @@ def invoice_ready(ctx: ActionContext) -> dict:
     subject = f"Invoice {number} — PDF ready to submit"
     link_text = (f"  {pdf_url}\n\n  (this link expires 7 days after rendering)\n"
                  if pdf_url else "  [no PDF link recorded — check the render milestone]\n")
+    unread = _unread_rows(ctx)
     body = (f"Invoice {number} is rendered and ready.\n\n"
             f"  Total: {currency} {total}\n\n"
-            f"{link_text}\n"
+            + (f"  !! {unread}\n\n" if unread else "")
+            + f"{link_text}\n"
             f"Check the PDF. {approve_hint}\n"
             "If anything is wrong, void the cycle and re-run rather than editing the invoice.\n"
             f"\nCycle {ctx.cycle.key}.\n")
@@ -156,6 +184,8 @@ def invoice_ready(ctx: ActionContext) -> dict:
                "<p style=\"margin:0 0 12px;color:#999;font-size:12px\">Link expires 7 days "
                "after rendering.</p>" if pdf_url else
                "<p style=\"margin:0 0 12px;color:#c00\">No PDF link was recorded.</p>")
+            + (f"<p style=\"margin:0 0 12px;padding:8px 12px;background:#fff4f4;color:#c00;"
+               f"border-radius:6px\">{escape(unread)}</p>" if unread else "")
             + f"<p style=\"margin:0 0 12px\">Check the PDF. "
             f"{escape(approve_hint)}</p>"
             "<p style=\"margin:0;color:#666\">If anything is wrong, void the cycle and "

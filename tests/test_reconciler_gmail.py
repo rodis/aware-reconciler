@@ -11,10 +11,12 @@ import json
 import pytest
 
 from reconciler.adapters.gmail import (
+    BODY_LIMIT,
     N8nGmailQuery,
     build_query,
     message_time,
     normalise,
+    normalise_metadata,
 )
 
 RAW = {
@@ -80,6 +82,24 @@ def test_the_snippet_is_whitespace_collapsed_and_bounded():
 
 
 # --- event time ----------------------------------------------------------------------------
+
+def test_the_body_keeps_its_line_breaks_where_the_snippet_flattens_them():
+    """Both fields exist because neither can do the other's job: matching wants a client's
+    wrapping to make no difference, parsing an `Expenses` block needs the record separator."""
+    out = normalise({"id": "x", "text": "Expenses\n Flight  |  420 \n\nHotel | 230.50"})
+
+    assert out["body"] == "Expenses\nFlight | 420\n\nHotel | 230.50"
+    assert "\n" not in out["snippet"]
+
+
+def test_the_body_is_bounded_like_the_snippet():
+    assert len(normalise({"id": "x", "text": "a" * 99999})["body"]) == BODY_LIMIT
+
+
+def test_the_metadata_search_reports_an_empty_body_rather_than_none():
+    """Same shape from both normalisers, so a caller never has to know which search ran."""
+    assert normalise_metadata({"id": "x", "Subject": "s"})["body"] == ""
+
 
 def test_the_date_header_becomes_epoch_seconds():
     assert message_time(RAW) == 1786871700   # 2026-08-16T09:15:00Z

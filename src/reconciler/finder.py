@@ -81,6 +81,14 @@ class SignalFinder:
     The match records `replied_to`, the original mail in the same thread, because that is the
     one sitting in the inbox: archiving it archives the thread, since a reply never has `INBOX`.
 
+    It also records `thread_replies` — every reply in that thread up to the approving one, with
+    its body. **This does not widen what the gate decides**: the gate is still "the first word
+    of a reply to this subject is in `accept`", and nothing else. The extra replies are carried
+    because a reply that was *not* a yes may still have said something a later stage needs — an
+    `Expenses` block typed before approving — and fetching is this side's job, so collecting it
+    here is what stops an action re-asking Gmail for a thread the finder already had in hand.
+    Reading it is `lines.from_reply`'s job; this stays a matcher.
+
     Filters run cheapest-first and the classifier runs **last**, so a reconcile that finds no
     plausible mail spends nothing on interpretation.
     """
@@ -188,9 +196,20 @@ class SignalFinder:
                             cycle.key, ts, answer, sorted(accept))
                 continue
             logger.info("cycle %s: approved by reply at %s", cycle.key, ts)
+            thread = body.get("gmail_thread_id")
+            # Up to and including the approving mail, oldest first (`candidates` is sorted).
+            # Anything sent AFTER a yes belongs to whatever conversation follows, not to the
+            # approval this milestone records.
+            replies = [
+                {"upstream_id": b.get("upstream_id"), "body": b.get("body") or ""}
+                for t, b in candidates
+                if "SENT" in b.get("labels", []) and t <= ts
+                and (b.get("gmail_thread_id") == thread if thread else b is body)
+            ]
             return {"matched": signal.get("source", "signal"), "matched_at": ts,
                     "answer": answer, "evidence": body,
-                    "replied_to": originals.get(body.get("gmail_thread_id"))}
+                    "thread_replies": replies,
+                    "replied_to": originals.get(thread)}
         return None
 
 

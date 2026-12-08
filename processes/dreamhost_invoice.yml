@@ -66,13 +66,24 @@ stages:
         accept: ["yes"]
       slack_seconds: 900
 
-  # AFTER gate ① on purpose. The approval wait is the window in which a human is actually
-  # looking at the numbers; the prior art read extras seconds after the run started, so the
-  # table had to be filled in before you had seen the draft.
+  # AFTER gate ① on purpose — and since 2026-12-08 literally MADE of it: the expenses are
+  # typed into the replies the gate matched, so there is no second place to keep in sync. The
+  # prior art read an n8n Data Table seconds after the run started, so it had to be filled in
+  # before you had seen the draft, and its per-month name is what silently emptied it.
+  #
+  # The STAGE NAME stays `manual_lines` although its action changed. Renaming it would leave
+  # every completed cycle missing a stage it never recorded, and the next pass would find that
+  # stage ready and re-run it on all of them.
   - name: manual_lines
     kind: act
     after: [data_approved]
-    action: lines.manual
+    action: lines.from_reply
+    config:
+      # Whose replies to read: every reply in that thread up to and including the "yes", so a
+      # "no" carrying an Expenses block still counts. The GATE is unchanged — a reply that is
+      # not a yes leaves it open exactly as before; this only says which mails are read once
+      # it closes.
+      evidence_of: data_approved
 
   - name: total_computed
     kind: act

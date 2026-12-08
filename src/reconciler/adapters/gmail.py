@@ -39,6 +39,28 @@ def build_query(signal: dict) -> str:
     return " ".join(parts)
 
 
+# How much of a reply's body is carried, with its line structure intact. The same ingress
+# reasoning as `snippet`'s 1000, loosened rather than abandoned: a reply quotes the mail it
+# answers, so what the human TYPED is at the top and 4 KiB reaches it comfortably, while a full
+# body is the ~110 KB that OOM-killed n8n's queue-mode Redis on 2026-11-03.
+BODY_LIMIT = 4000
+
+
+def body_text(message: dict) -> str:
+    """The body with its LINE BREAKS KEPT — the half `snippet` cannot serve.
+
+    `snippet` collapses all whitespace, and that is right for what reads it: `_first_word` and
+    `_mentions` both want a client's wrapping to make no difference. But a reply that carries
+    *data* — an `Expenses` block — is typed as lines, and collapsing them leaves
+    `Expenses Flight to Zurich | 420 Hotel | 230` with no record separator left in it.
+
+    So both fields exist, and neither is redundant: whitespace WITHIN a line is still collapsed
+    (a client's tabs and nbsp between columns are noise), only the newline survives.
+    """
+    raw = str(message.get("text") or message.get("snippet") or "")
+    return "\n".join(" ".join(line.split()) for line in raw.splitlines())[:BODY_LIMIT]
+
+
 def normalise(message: dict) -> dict:
     """One raw Gmail item into the flat shape signals are matched against.
 
@@ -58,6 +80,8 @@ def normalise(message: dict) -> dict:
         # A bounded prefix, never the whole body: it is evidence of what was approved, not an
         # archive. The same ~1 MiB ingress reasoning as the connector's snippet cap.
         "snippet": " ".join(str(message.get("text") or message.get("snippet") or "").split())[:1000],
+        # Flattened for matching above, line-structured for parsing here. See `body_text`.
+        "body": body_text(message),
     }
 
 
@@ -169,6 +193,9 @@ def normalise_metadata(message: dict) -> dict:
         "from_name": name,
         "from_domain": address.split("@")[-1].lower() if "@" in address else "",
         "snippet": " ".join(str(message.get("snippet") or "").split())[:1000],
+        # The metadata search fetches no body at all; the key is present so both normalisers
+        # return the same shape and a caller never has to know which search produced a row.
+        "body": "",
     }
 
 

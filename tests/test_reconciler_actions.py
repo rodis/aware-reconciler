@@ -5,6 +5,7 @@ so these are the assertions that say the rebuild is actually better, not merely 
 """
 
 from datetime import date
+from decimal import Decimal
 
 import pytest
 
@@ -15,7 +16,7 @@ from reconciler.actions import (
     register_action,
     registered_actions,
 )
-from reconciler.actions.lines import business_days
+from reconciler.actions.lines import business_days, parse_expenses
 from reconciler.core import Cycle, Milestone
 
 
@@ -33,18 +34,10 @@ def _ctx(cycle=None, milestones=None, config=None, services=None):
     )
 
 
-class FakeExtras:
-    def __init__(self, rows):
-        self.rows = rows
-
-    def lines_for(self, cycle):
-        return self.rows
-
-
 # --- the registry ------------------------------------------------------------------------
 
 def test_the_builtin_actions_are_registered():
-    assert {"lines.worked_days", "lines.manual", "compute.total"} <= set(registered_actions())
+    assert {"lines.worked_days", "lines.from_reply", "compute.total"} <= set(registered_actions())
 
 
 def test_an_unknown_action_names_what_is_available():
@@ -110,45 +103,133 @@ def test_the_day_rate_is_required_never_defaulted():
         build_action("lines.worked_days")(_ctx(cycle=cycle))
 
 
-# --- lines.manual -------------------------------------------------------------------------
+# --- lines.from_reply: expenses typed into the approval reply ------------------------------
 
-def test_no_extras_source_means_no_lines():
-    assert build_action("lines.manual")(_ctx()) == {"lines": []}
-
-
-def test_an_empty_extras_source_means_no_lines():
-    ctx = _ctx(services=Services(extras=FakeExtras([])))
-    assert build_action("lines.manual")(ctx) == {"lines": []}
+def _approved(*bodies):
+    """A `data_approved` milestone carrying the thread the gate matched, oldest reply first."""
+    return {"data_approved": Milestone("data_approved", 1, {"thread_replies": [
+        {"upstream_id": f"r{i}", "body": body} for i, body in enumerate(bodies)]})}
 
 
-def test_the_live_coursera_row_becomes_a_line():
-    rows = [{"description": "Coursera Annual sbscription", "amount": 239.4}]
-    ctx = _ctx(services=Services(extras=FakeExtras(rows)))
+def _from_reply(*bodies):
+    return build_action("lines.from_reply")(
+        _ctx(milestones=_approved(*bodies), config={"evidence_of": "data_approved"}))
 
-    (line,) = build_action("lines.manual")(ctx)["lines"]
 
-    assert line == {"description": "Coursera Annual sbscription",
-                    "amount": "239.4", "kind": "manual"}
+def test_an_approval_carrying_no_expenses_contributes_nothing():
+    assert _from_reply("yes")["lines"] == []
+
+
+def test_an_expenses_section_becomes_lines():
+    result = _from_reply("yes\n\nExpenses\nFlight to Zurich | 420\nHotel | 230.50\n")
+
+    assert result["lines"] == [
+        {"description": "Flight to Zurich", "amount": "420", "kind": "manual"},
+        {"description": "Hotel", "amount": "230.50", "kind": "manual"},
+    ]
+    assert result["problems"] == []
+
+
+def test_expenses_sent_in_an_earlier_no_reply_still_count():
+    """The reason the whole thread is read: you answer "no" with a correction and approve
+    later. A non-yes reply never closed the gate, and still does not."""
+    result = _from_reply("no\n\nExpenses\nTaxi | 20\n", "yes")
+    assert [line["description"] for line in result["lines"]] == ["Taxi"]
+
+
+def test_a_quoted_earlier_reply_is_not_billed_twice():
+    """Mail clients quote. Read the quoted text and the second reply re-bills the first
+    reply's rows — the one failure mode thread-wide parsing introduces."""
+    result = _from_reply(
+        "no\n\nExpenses\nTaxi | 20\n",
+        ("yes\n\n"
+         "On Mon, 1 Dec 2026 at 09:23, Aware <aware@example.com> wrote:\n"
+         "> no\n>\n> Expenses\n> Taxi | 20\n"),
+    )
+    assert [line["amount"] for line in result["lines"]] == ["20"]
+
+
+def test_an_outlook_style_quote_block_is_cut_too():
+    result = _from_reply("yes\n\n-----Original Message-----\nExpenses\nTaxi | 20\n")
+    assert result["lines"] == []
+
+
+def test_the_same_message_listed_twice_is_read_once():
+    milestones = {"data_approved": Milestone("data_approved", 1, {"thread_replies": [
+        {"upstream_id": "r1", "body": "Expenses\nTaxi | 20\n"},
+        {"upstream_id": "r1", "body": "Expenses\nTaxi | 20\n"}]})}
+    result = build_action("lines.from_reply")(
+        _ctx(milestones=milestones, config={"evidence_of": "data_approved"}))
+    assert len(result["lines"]) == 1
 
 
 def test_two_rows_with_the_same_description_both_survive():
     """The prior art wrote `invoice_amount_extra_<description>` as a Redis key, so two rows
     described "travel" silently overwrote each other — and the prefix-sum never noticed."""
-    rows = [{"description": "travel", "amount": "40.00"},
-            {"description": "travel", "amount": "60.00"}]
-    ctx = _ctx(services=Services(extras=FakeExtras(rows)))
-
-    lines = build_action("lines.manual")(ctx)["lines"]
-
-    assert [line["amount"] for line in lines] == ["40.00", "60.00"]
+    result = _from_reply("Expenses\ntravel | 40.00\ntravel | 60.00\n")
+    assert [line["amount"] for line in result["lines"]] == ["40.00", "60.00"]
 
 
-def test_a_description_containing_a_dot_needs_no_special_handling():
-    # `dotNotation: false` was a workaround for descriptions becoming nested object keys.
-    rows = [{"description": "AWS bill (eu-west-1.prod)", "amount": "12.00"}]
-    ctx = _ctx(services=Services(extras=FakeExtras(rows)))
-    (line,) = build_action("lines.manual")(ctx)["lines"]
-    assert line["description"] == "AWS bill (eu-west-1.prod)"
+def test_an_unreadable_amount_is_reported_rather_than_raised():
+    """A raise inside an `act` ends the pass, stalling the invoice in the one way nothing
+    downstream can tell apart from legitimately waiting."""
+    result = _from_reply("Expenses\nFlight | 420\nTaxi | 1,234\n")
+
+    assert [line["description"] for line in result["lines"]] == ["Flight"]
+    (problem,) = result["problems"]
+    assert problem["row"] == "Taxi | 1,234"
+    assert problem["message_id"] == "r0"
+
+
+def test_a_row_with_no_description_is_reported():
+    result = _from_reply("Expenses\n | 420\n")
+    assert result["lines"] == []
+    assert result["problems"][0]["reason"] == "no description"
+
+
+def test_a_second_separator_is_refused_rather_than_guessed():
+    result = _from_reply("Expenses\nFlight | Zurich | 420\n")
+    assert result["lines"] == []
+    assert "more than one" in result["problems"][0]["reason"]
+
+
+def test_the_evidence_stage_is_required():
+    with pytest.raises(ValueError, match="evidence_of"):
+        build_action("lines.from_reply")(_ctx(milestones=_approved("yes"), config={}))
+
+
+# --- parse_expenses ------------------------------------------------------------------------
+
+@pytest.mark.parametrize("header", ["Expenses", "expenses", "EXPENSES", "Expenses:"])
+def test_the_header_is_matched_leniently(header):
+    lines, _ = parse_expenses(f"{header}\nTaxi | 20\n")
+    assert [line.description for line in lines] == ["Taxi"]
+
+
+def test_a_blank_line_between_the_header_and_the_rows_is_tolerated():
+    lines, _ = parse_expenses("Expenses\n\nTaxi | 20\n")
+    assert len(lines) == 1
+
+
+def test_the_section_ends_at_the_first_line_that_is_not_a_row():
+    lines, problems = parse_expenses("Expenses\nTaxi | 20\n\nThanks!\nsent from my phone\n")
+    assert [line.description for line in lines] == ["Taxi"]
+    assert problems == []
+
+
+def test_a_negative_amount_is_a_credit_not_an_error():
+    lines, problems = parse_expenses("Expenses\nRefund | -45\n")
+    assert problems == []
+    assert lines[0].amount == Decimal("-45")
+
+
+def test_a_currency_symbol_in_the_amount_is_stripped():
+    lines, _ = parse_expenses("Expenses\nHotel | $230.50\n")
+    assert lines[0].amount == Decimal("230.50")
+
+
+def test_prose_with_no_header_yields_nothing():
+    assert parse_expenses("yes, looks right to me | thanks") == ([], [])
 
 
 # --- compute.total ------------------------------------------------------------------------

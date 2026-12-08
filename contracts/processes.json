@@ -60,7 +60,7 @@
           "after": [
             "data_approved"
           ],
-          "detail": "lines.manual",
+          "detail": "lines.from_reply",
           "event": "dreamhost_invoice_manual_lines"
         },
         {
