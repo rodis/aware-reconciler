@@ -489,6 +489,22 @@ class _Labels:
         pass
 
 
+class _Agent:
+    """The counterparty, as far as a full walk is concerned.
+
+    Wired here because the walk now reaches `completion_announced`, and the action refuses
+    rather than skipping when no channel exists — a completion announced to nobody is invisible,
+    which is the failure the loud stop is for. These tests assert the WALK, so they supply the
+    port the way production does.
+    """
+
+    def __init__(self):
+        self.told = []
+
+    def notify(self, *, route, body):
+        self.told.append((route, body))
+
+
 class _Replies:
     """Satisfies both reply gates and both payment classifications.
 
@@ -527,7 +543,7 @@ def test_an_expense_typed_into_a_reply_reaches_the_rendered_invoice():
     world = RealWorld(
         definition,
         sink=DryRunMilestones(definition),
-        services=Services(mailer=_Mailbox(), pdf=pdf, labels=_Labels()),
+        services=Services(mailer=_Mailbox(), pdf=pdf, labels=_Labels(), agent=_Agent()),
         finders={"gmail": _Replies(), "classify": _Replies()},
     )
 
@@ -554,7 +570,7 @@ def test_the_second_gate_reading_the_same_thread_does_not_bill_the_expense_twice
     reconcile(definition, cycle, {}, RealWorld(
         definition,
         sink=DryRunMilestones(definition),
-        services=Services(mailer=_Mailbox(), pdf=pdf, labels=_Labels()),
+        services=Services(mailer=_Mailbox(), pdf=pdf, labels=_Labels(), agent=_Agent()),
         finders={"gmail": _Replies(), "classify": _Replies()},
     ))
 

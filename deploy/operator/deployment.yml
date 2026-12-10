@@ -58,6 +58,16 @@ spec:
             # The invoice's `gmail.archive` stages (n8n `Relay: gmail label remove`, WT077ZcgeAHRiEB5):
             # removing INBOX is archiving. Same token, same reasoning as the trash relay above.
             - {name: GMAIL_LABEL_URL, value: "https://n8n.prod.rods.me/webhook/e4f7a1c9-2b60-4d83-9f15-7ac3e50b8d24"}
+            # The AGENT — Hermes on vm2592, the counterparty `agent.notify` tells. Plain config,
+            # not a secret, exactly like the relays above: the URL alone does nothing, because
+            # the webhook adapter refuses an unsigned request. AGENT_WEBHOOK_SECRET comes from
+            # Doppler (kafka-aiven-credentials/reconciler) through `reconciler-credentials`.
+            #
+            # PLAIN HTTP, deliberately and temporarily (owner, 2026-12-09: "TLS later"). The
+            # HMAC gives integrity, not confidentiality, so the body crosses the public internet
+            # readable — which is why it names a cycle and nothing else. Reaching the host at all
+            # depends on the role's ufw allow-list, which names these three worker nodes.
+            - {name: AGENT_WEBHOOK_URL, value: "http://208.113.209.11:8644"}
           volumeMounts:
             - {name: mysql-ca, mountPath: /etc/ssl/mysql, readOnly: true}
           resources:
