@@ -124,6 +124,16 @@
           "event": "dreamhost_invoice_payment_processed"
         },
         {
+          "name": "completion_announced",
+          "label": "Completion announced",
+          "kind": "act",
+          "after": [
+            "payment_processed"
+          ],
+          "detail": "agent.notify",
+          "event": "dreamhost_invoice_completion_announced"
+        },
+        {
           "name": "approval_mail_archived",
           "label": "Approval mail archived",
           "kind": "act",
