@@ -203,9 +203,15 @@ def test_unknown_tool_is_refused(invoice):
 # --- the guarantee ----------------------------------------------------------------------
 
 def test_the_server_exposes_only_read_tools():
-    """A write tool added here would be a second writer wearing a reader's name."""
+    """A write tool added here would be a second writer wearing a reader's name.
+
+    The exact NAMES are pinned too, not just the count. An agent's memory survives gateway
+    restarts and outlived the fit-test fixture: renaming `get_cycle_state` to `get_cycle` broke
+    every detail lookup in a live conversation while leaving `list_cycles` working, because the
+    agent reached for the name it remembered. A rename here is a breaking change.
+    """
     assert {t["name"] for t in __import__(
-        "reconciler.mcp_server", fromlist=["TOOLS"]).TOOLS} == {"list_cycles", "get_cycle"}
+        "reconciler.mcp_server", fromlist=["TOOLS"]).TOOLS} == {"list_cycles", "get_cycle_state"}
 
 
 def test_the_module_never_reaches_a_writer():
