@@ -174,8 +174,31 @@ def _since(stage: Stage, cycle: Cycle, milestones: dict[str, Milestone]) -> int:
     The *latest* predecessor, not `after[-1]`: with a DAG the list order carries no meaning,
     and looking from an earlier branch's timestamp would re-examine evidence that predates
     the stage actually becoming ready. A stage with no predecessors looks from cycle open.
+
+    **`anchor: cycle_open` looks from the cycle instead, and it exists because a predecessor's
+    timestamp is when WE RECORDED it, not when the world acted.** For a reply gate the two are
+    nearly the same — we sent the mail, so the evidence cannot predate our own milestone by
+    more than `slack_seconds`. For a THIRD PARTY the assumption is false by construction:
+    DreamHost does not wait for us to notice their approval before paying.
+
+    Observed 2026-12-10 on `dh_invoice_2026_012`. `invoice_approved` was recorded at
+    22:48:26 on the 9th; `payment_submitted` therefore searched from 22:33:26 (minus the
+    900s default slack) and could never see "DreamHost submitted a payment to you", which had
+    arrived earlier that day. One candidate in the log, two in the mailbox, and a cycle stalled
+    forever on evidence already sitting in the inbox — with nothing downstream noticing, which
+    is the exact silent stall ADR 0012's trip-wire 7 is about.
+
+    Cycle open rather than a bigger `slack_seconds`: it is exact and self-adjusting where a
+    number is a guess that needs revisiting, and evidence for a cycle cannot predate the cycle.
+    It is also already this function's own answer for a stage with no predecessors, so it is
+    the existing notion of "as far back as is legitimate here" rather than a new one.
+
+    Safe because correlation, not time, is what ties evidence to a cycle: these signals carry
+    `from`, `mentions: invoice_number` and a classifier, and `SignalFinder` documents
+    `mentions` as "what makes the widened window safe". Do NOT put this on a signal that leans
+    on time to disambiguate.
     """
-    if not stage.after:
+    if not stage.after or stage.signal.get("anchor") == "cycle_open":
         return cycle.opened_at
     return max(milestones[dep].timestamp for dep in stage.after)
 
