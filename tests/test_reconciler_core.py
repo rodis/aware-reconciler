@@ -241,3 +241,75 @@ def test_an_act_returning_an_empty_payload_still_completes(cycle):
 
     assert outcome.status is Status.COMPLETE
     assert outcome.advanced == ["computed_lines", "next"]
+
+
+# --- `anchor: cycle_open` ------------------------------------------------------------------
+#
+# The regression this prevents is a SILENT STALL, not a wrong answer: invoice 12 sat waiting on
+# `payment_submitted` while the mail that satisfies it was already in the inbox, because the
+# search floor was the moment WE recorded the previous stage.
+
+def _stage(name, after, signal):
+    from reconciler.definition import Stage
+    return Stage(name=name, kind="await", after=after, signal=signal)
+
+
+def test_since_defaults_to_the_latest_predecessor():
+    from reconciler.core import Cycle, Milestone, _since
+    cycle = Cycle(key="c", process="p", user_id="u", opened_at=1000)
+    milestones = {"a": Milestone(stage="a", timestamp=5000),
+                  "b": Milestone(stage="b", timestamp=7000)}
+    assert _since(_stage("x", ["a", "b"], {"classify": "?"}), cycle, milestones) == 7000
+
+
+def test_anchor_cycle_open_looks_from_the_cycle_not_the_predecessor():
+    from reconciler.core import Cycle, Milestone, _since
+    cycle = Cycle(key="c", process="p", user_id="u", opened_at=1000)
+    milestones = {"a": Milestone(stage="a", timestamp=5000)}
+    stage = _stage("x", ["a"], {"classify": "?", "anchor": "cycle_open"})
+    assert _since(stage, cycle, milestones) == 1000
+
+
+def test_third_party_mail_that_predates_our_recording_is_still_found():
+    """The exact shape of the invoice 12 stall, in numbers.
+
+    `invoice_approved` recorded at 22:48:26 on 2026-12-09; the payment mail arrived earlier the
+    same day. With the default anchor the floor is the recording time and the mail is invisible
+    no matter how many passes run — the cycle waits forever on evidence it already has.
+    """
+    from reconciler.core import Cycle, Milestone, _since
+    cycle_open = 1764547405          # 2026-12-01T08:23:25Z
+    recorded_at = 1796855306         # 2026-12-09T22:48:26Z, when WE saw the approval
+    mail_arrived = recorded_at - 36000   # ten hours earlier, when DreamHost actually paid
+
+    cycle = Cycle(key="dh_invoice_2026_012", process="dreamhost_invoice", user_id="rods",
+                  opened_at=cycle_open)
+    milestones = {"invoice_approved": Milestone(stage="invoice_approved",
+                                                timestamp=recorded_at)}
+    signal = {"source": "classify", "from": "accounting@dreamhost.com",
+              "mentions": "invoice_number"}
+
+    default_floor = _since(_stage("payment_submitted", ["invoice_approved"], signal),
+                           cycle, milestones)
+    assert default_floor > mail_arrived, "precondition: the default floor hides the mail"
+
+    anchored = _since(_stage("payment_submitted", ["invoice_approved"],
+                             signal | {"anchor": "cycle_open"}), cycle, milestones)
+    assert anchored <= mail_arrived, "the anchored floor must reach back to the real mail"
+
+
+def test_the_invoice_payment_stages_are_anchored():
+    """A guard on the definition itself: both third-party awaits must carry the anchor.
+
+    Written as a test rather than a comment because the failure it prevents is invisible —
+    nothing errors, a stage simply never matches and the cycle waits.
+    """
+    import pathlib
+
+    from reconciler.definition import load_definitions
+
+    processes = pathlib.Path(__file__).resolve().parents[1] / "processes"
+    invoice = next(d for d in load_definitions(processes) if d.name == "dreamhost_invoice")
+    by_name = {s.name: s for s in invoice.stages}
+    for name in ("payment_submitted", "payment_processed"):
+        assert by_name[name].signal.get("anchor") == "cycle_open", name

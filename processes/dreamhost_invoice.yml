@@ -168,6 +168,11 @@ stages:
     signal:
       source: classify
       from: accounting@dreamhost.com
+      # From cycle open, not from the predecessor milestone: DreamHost acts on its own
+      # schedule and its mail routinely predates our RECORDING of the previous stage.
+      # Invoice 12 stalled exactly here — see `core._since`. Safe because `mentions`
+      # ties the mail to this invoice number, so time is not doing the correlating.
+      anchor: cycle_open
       mentions: invoice_number
       classify: >-
         Does this email announce that a payment has been INITIATED — set in motion, submitted
@@ -183,6 +188,11 @@ stages:
     signal:
       source: classify
       from: accounting@dreamhost.com
+      # From cycle open, not from the predecessor milestone: DreamHost acts on its own
+      # schedule and its mail routinely predates our RECORDING of the previous stage.
+      # Invoice 12 stalled exactly here — see `core._since`. Safe because `mentions`
+      # ties the mail to this invoice number, so time is not doing the correlating.
+      anchor: cycle_open
       mentions: invoice_number
       classify: >-
         Is this email confirming that a payment already sent has now COMPLETED — processed,
