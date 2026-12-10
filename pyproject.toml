@@ -54,6 +54,7 @@ processes = ["prefect>=3.0,<4"]
 
 [project.scripts]
 reconciler = "reconciler.run:main"
+reconciler-mcp = "reconciler.mcp_server:main"
 
 [build-system]
 requires = ["setuptools>=69"]
