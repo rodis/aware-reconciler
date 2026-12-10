@@ -153,7 +153,18 @@ LIST_TOOL = {
 }
 
 GET_TOOL = {
-    "name": "get_cycle",
+    # `get_cycle_state`, NOT `get_cycle`, and the name is load-bearing rather than cosmetic.
+    # The fit-test fixture called it `get_cycle_state`, and the agent's persistent memory
+    # outlived the fixture: after this server replaced it, every detail lookup failed with
+    # "'mcp__reconciler__get_cycle_state' is not a known tool name" while `list_cycles` — a name
+    # it had never learned and therefore looked up — worked fine. The owner saw "The detail
+    # lookup is unavailable to me right now".
+    #
+    # The same reasoning that kept the SERVER name stable applies one level down, and was missed:
+    # memory that survives restarts is the feature (fit-test criterion 4), so a renamed tool is a
+    # breaking change to something that remembers. Rename a tool only with a reason worth a
+    # broken session.
+    "name": "get_cycle_state",
     "description": (
         "Read one cycle in full: its context (worked period, day rate, currency), every "
         "milestone with its timestamp and payload, which stages are recorded, which the next "
