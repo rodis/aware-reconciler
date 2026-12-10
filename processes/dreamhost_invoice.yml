@@ -200,6 +200,29 @@ stages:
         outcome. An earlier, separate email announced that the payment was being sent; that
         announcement must NOT match here.
 
+  # --- tell the counterparty, before any housekeeping ---------------------------------------
+  #
+  # A STAGE, not a controller hook. Being a stage is what makes it exactly-once
+  # (`PRIMARY KEY (cycle_key, stage)`), visible to the agent's own reader, and ordered by the DAG
+  # so it genuinely follows the work.
+  #
+  # BEFORE the archives, and that placement was a mistake first: it sat after them, until a test
+  # pointed at the comment below. A pass ends at the first raise, so housekeeping is last
+  # precisely so it can never stop the invoice — and an announcement placed after it inherits the
+  # opposite property, where a label-relay outage silently costs the owner the one message they
+  # actually want. What they care about is that the money arrived, which is true at
+  # `payment_processed`; the archives are tidying.
+  #
+  # The body names a cycle and a stage and carries NO prose — the agent has the conversation and
+  # the context, so it composes. See `actions/agent.py`.
+  - name: completion_announced
+    kind: act
+    after: [payment_processed]
+    action: agent.notify
+    config:
+      route: invoice-closed
+      event: cycle_completed
+
   # --- housekeeping: archive each mail once the process has moved past it ------------------
   #
   # `gmail.archive` takes INBOX off the mail a gate matched. For the two reply gates that is
@@ -239,3 +262,4 @@ stages:
     action: gmail.archive
     config:
       evidence_of: invoice_approved
+

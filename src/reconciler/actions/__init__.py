@@ -41,6 +41,18 @@ class LabelRemover(Protocol):
     def remove(self, *, message_id: str, label: str) -> None: ...
 
 
+class AgentChannel(Protocol):
+    """The reconciler's one outbound word to its counterparty.
+
+    Not `Mailer` under another name, and the difference is the whole second amendment: a mailer
+    is handed prose to deliver, this is handed a FACT. `body` names a cycle and a stage; the
+    agent composes. Nothing here returns a value — the agent answers the human in chat, and
+    whatever is decided comes back as a recorded outcome a later pass finds.
+    """
+
+    def notify(self, *, route: str, body: dict) -> None: ...
+
+
 @dataclass(frozen=True)
 class Services:
     """Ports the impure actions need. Optional so a pure action needs none of them wired."""
@@ -48,6 +60,7 @@ class Services:
     mailer: Mailer | None = None
     pdf: PdfRenderer | None = None
     labels: LabelRemover | None = None
+    agent: AgentChannel | None = None
 
 
 @dataclass(frozen=True)
@@ -85,6 +98,7 @@ def registered_actions() -> list[str]:
 
 # Importing the package registers the built-ins, mirroring inference/engines/__init__.py.
 from reconciler.actions import (  # noqa: E402,F401  (side-effect imports)
+    agent,
     compute,
     lines,
     mailbox,

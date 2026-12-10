@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 
 from reconciler.actions import Services
+from reconciler.adapters.agent import ConsoleAgent, HermesWebhook
 from reconciler.adapters.craftmypdf import CraftMyPdf
 from reconciler.adapters.gateway import DryRunMilestones, GatewayMilestones
 from reconciler.adapters.gmail import N8nGmailMetadataQuery, N8nGmailQuery
@@ -112,6 +113,21 @@ def mailer_for(options: RunOptions):
     return ConsoleMailer()
 
 
+def agent_for(options: RunOptions):
+    """The counterparty's inbound webhook; a console one in a dry run.
+
+    None when `AGENT_WEBHOOK_URL` is unset, and `agent.notify` then raises when a cycle reaches
+    it — the same loud stop as a missing mailer. A process whose completion is announced to
+    nobody is worse than one that fails here, because the first kind is invisible.
+    """
+    if options.dry_run:
+        return ConsoleAgent()
+    url = os.environ.get("AGENT_WEBHOOK_URL")
+    if not url:
+        return None
+    return HermesWebhook(base_url=url, secret=os.environ["AGENT_WEBHOOK_SECRET"])
+
+
 def services_for(options: RunOptions) -> Services:
     # No `extras` service: manual lines are typed into the approval reply and read off the
     # gate's own milestone by `lines.from_reply`, so there is nothing to wire (ADR 0012's
@@ -119,7 +135,8 @@ def services_for(options: RunOptions) -> Services:
     key = os.environ.get("CRAFTMYPDF_API_KEY")
     return Services(mailer=mailer_for(options),
                     pdf=CraftMyPdf(api_key=key) if key else None,
-                    labels=label_relay_for(options))
+                    labels=label_relay_for(options),
+                    agent=agent_for(options))
 
 
 def label_relay_for(options: RunOptions):
