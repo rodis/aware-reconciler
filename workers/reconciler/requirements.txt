@@ -20,6 +20,9 @@ pymysql>=1.1
 pydantic>=2.6
 pyyaml
 python-dotenv
+# Google Sheets by service account (`adapters/sheets.py`): the token is an RS256-signed JWT, and
+# the stdlib cannot sign RSA. Brings `cryptography`. Imported lazily, HTTP stays urllib.
+google-auth>=2.30
 # The operator runtime: the same image runs `kopf run -m reconciler.controllers.entrypoint` as a
 # Deployment (the Deployment supplies the command; ENTRYPOINT stays the CLI). PINNED EXACTLY,
 # not a range: the RBAC in the deploy manifests was found by running 1.45.1 — it lists namespaces

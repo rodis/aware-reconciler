@@ -30,6 +30,13 @@ dependencies = [
     # library in the image, and `pyformat` paramstyle (%(name)s) identical to psycopg — which is
     # why the adapter's parameter dicts carried over unchanged.
     "pymysql>=1.1",
+    # Google Sheets by service account (`adapters/sheets.py`, the cleaning timesheet). Here only
+    # to sign the RS256 JWT a service account authenticates with, which the stdlib cannot do;
+    # the HTTP is urllib like every other adapter. A base dep rather than an extra so the agent
+    # host's venv — which installs this project for the MCP console scripts — gets it with no
+    # extra to remember. Imported lazily. Restated in workers/reconciler/requirements.txt,
+    # because that image installs a list, not the project.
+    "google-auth>=2.30",
 ]
 
 [project.optional-dependencies]
@@ -55,6 +62,7 @@ processes = ["prefect>=3.0,<4"]
 [project.scripts]
 reconciler = "reconciler.run:main"
 reconciler-mcp = "reconciler.mcp_server:main"
+reconciler-timesheet-mcp = "reconciler.timesheet_mcp:main"
 
 [build-system]
 requires = ["setuptools>=69"]
