@@ -32,10 +32,8 @@ dependencies = [
     "pymysql>=1.1",
     # Google Sheets by service account (`adapters/sheets.py`, the cleaning timesheet). Here only
     # to sign the RS256 JWT a service account authenticates with, which the stdlib cannot do;
-    # the HTTP is urllib like every other adapter. A base dep rather than an extra so the agent
-    # host's venv — which installs this project for the MCP console scripts — gets it with no
-    # extra to remember. Imported lazily. Restated in workers/reconciler/requirements.txt,
-    # because that image installs a list, not the project.
+    # the HTTP is urllib like every other adapter. Imported lazily. Restated in
+    # workers/reconciler/requirements.txt, because that image installs a list, not the project.
     "google-auth>=2.30",
 ]
 

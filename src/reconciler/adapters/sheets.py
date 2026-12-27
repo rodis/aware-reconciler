@@ -94,11 +94,10 @@ class GoogleSheets:
         key, spreadsheet = environ.get(ENV_KEY), environ.get(ENV_SPREADSHEET)
         if not key or not spreadsheet:
             return None
-        # Raw JSON, or base64 of it. Both, because the two hosts differ: Doppler hands the pod
-        # the JSON as it is, while the agent host's env file is SOURCED BY sh, where a key full
-        # of quotes and `\n` escapes is one quoting mistake from a corrupted private key.
-        # Base64 has no character sh interprets. Told apart by the first byte: JSON starts `{`,
-        # and base64 never contains one.
+        # Raw JSON, or base64 of it. Doppler hands the pod the JSON as it is; base64 is accepted
+        # for anywhere the value has to pass through a shell or an env file, where a key full of
+        # quotes and `\n` escapes is one quoting mistake from a corrupted private key. Told
+        # apart by the first byte: JSON starts `{`, and base64 never contains one.
         text = key.strip()
         try:
             if not text.startswith("{"):

@@ -5,8 +5,21 @@ the conversation's outcome comes back through an MCP write tool. Until this modu
 step existed only as a fixture. Here it is one cell of one spreadsheet.
 
 **A second server, not a tool added to `mcp_server.py`.** The reader is read-only by
-construction and a test keeps it so; this is a separate process with a separate credential,
-registered on the agent host under its own flag. Neither module imports the other.
+construction and a test keeps it so; this is a separate process with a separate credential.
+Neither module imports the other.
+
+**It runs in the cluster, not beside the agent** (owner, 2026-12-27): the agent only talks.
+`--http HOST:PORT` serves MCP's Streamable HTTP transport in its stateless form — one JSON-RPC
+message per `POST /mcp`, answered as `application/json`; no SSE, no session id, no SDK. The
+agent host holds a URL and one token, and nothing of Google's.
+
+**The endpoint is on the internet, so it is never open.** Every `/mcp` request must carry
+`Authorization: Bearer <TIMESHEET_MCP_TOKEN>`, compared in constant time BEFORE the body is
+read, and the server refuses to START without a token of at least 32 characters — an endpoint
+that comes up open because a secret was missing is the failure ruled out here. What the token
+is worth if stolen is exactly the four rules below: a number from 0 to 24 into an empty hours
+cell of an expected work day, and reading that window. The token and the `Authorization`
+header are never logged.
 
 **It fails closed, and every refusal is an error the agent can relay — never a silent no-op:**
 
@@ -21,18 +34,24 @@ and turning "3h30" or "she didn't come" into a number, is the agent's; the schem
 `YYYY-MM-DD` string and a number in `0..24`, and this module checks both again itself rather
 than trusting whatever enforced the schema upstream.
 
-**Its configuration is the checked-out `deploy/operator/cleaningtimesheet-home.yml`** — the same
-object the operator runs — so there is one authored copy of the work days, the zone and the
-header names. `spec.dryRun` is deliberately NOT read here: it governs the controller; whether
+**Its configuration is `deploy/operator/cleaningtimesheet-home.yml`** — the same object the
+operator runs, mounted into the pod from a generated ConfigMap (`CLEANING_TIMESHEET_OBJECT`) —
+so there is one authored copy of the work days, the zone and the header names. It is read from
+a file and not from the Kubernetes API, which would put a ServiceAccount with RBAC on the one
+pod in the namespace the internet can reach. `spec.dryRun` is deliberately NOT read here: it governs the controller; whether
 this tool exists at all is the agent host's own flag.
 
-The protocol is the same stdio JSON-RPC loop as the reader: `initialize`, `tools/list`,
-`tools/call`.
+The protocol is `initialize`, `tools/list`, `tools/call`. One function, `handle`, answers a
+message; the stdio loop (tests and local use) and the HTTP listener both call it, so the two
+transports cannot drift.
 """
 
 from __future__ import annotations
 
+import argparse
 import datetime
+import hmac
+import http.server
 import json
 import logging
 import math
@@ -40,6 +59,7 @@ import os
 import pathlib
 import re
 import sys
+import threading
 
 import yaml
 
@@ -51,6 +71,14 @@ logger = logging.getLogger("reconciler.timesheet_mcp")
 SERVER_NAME = "reconciler-timesheet"
 SERVER_VERSION = "1.0.0"
 PROTOCOL_VERSION = "2025-06-18"
+
+ENV_TOKEN = "TIMESHEET_MCP_TOKEN"
+MIN_TOKEN_LENGTH = 32
+MCP_PATH = "/mcp"
+HEALTH_PATH = "/healthz"
+# A tool call is a date and a number. Anything near this size is not one.
+MAX_BODY_BYTES = 64 * 1024
+SOCKET_TIMEOUT_SECONDS = 30
 
 ENV_OBJECT = "CLEANING_TIMESHEET_OBJECT"
 DEFAULT_OBJECT = (pathlib.Path(__file__).resolve().parents[2]
@@ -183,17 +211,56 @@ class Timesheet:
         raise KeyError(name)
 
 
-def _reply(msg_id, result) -> None:
-    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg_id, "result": result}) + "\n")
-    sys.stdout.flush()
+def _result(msg_id, result) -> dict:
+    return {"jsonrpc": "2.0", "id": msg_id, "result": result}
 
 
-def _error(msg_id, text: str) -> None:
-    _reply(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
+def _error(msg_id, text: str) -> dict:
+    return _result(msg_id, {"content": [{"type": "text", "text": text}], "isError": True})
+
+
+def handle(tools: Timesheet, msg) -> dict | None:
+    """Answer ONE JSON-RPC message: the response to send, or None when none is owed.
+
+    The whole protocol, with no transport in it — stdio and HTTP both call this. A message
+    with no `id` is a notification: it gets no response and is never dispatched to a tool, so
+    nothing can be written without an answer saying what was written.
+    """
+    if not isinstance(msg, dict) or msg.get("id") is None or "method" not in msg:
+        return None
+    method, msg_id = msg["method"], msg["id"]
+    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+
+    if method == "initialize":
+        return _result(msg_id, {
+            "protocolVersion": params.get("protocolVersion", PROTOCOL_VERSION),
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION}})
+    if method == "tools/list":
+        return _result(msg_id, {"tools": TOOLS})
+    if method == "tools/call":
+        name, args = params.get("name"), params.get("arguments") or {}
+        if not isinstance(args, dict):
+            return _error(msg_id, "refused: arguments must be an object")
+        try:
+            result = tools.call(name, args)
+        except KeyError:
+            return _error(msg_id, "no such tool: %s" % name)
+        except Refusal as refusal:
+            return _error(msg_id, "refused: %s" % refusal)
+        except Exception as exc:                                          # noqa: BLE001
+            # A failed call is an answer the agent relays ("I could not reach the sheet"), not
+            # a dead session. It also never reads as success: a write that raised is reported
+            # as not done.
+            logger.warning("tool %s failed: %s", name, exc)
+            return _error(msg_id, "failed, nothing recorded: %s" % exc)
+        return _result(msg_id, {"content": [{"type": "text",
+                                             "text": json.dumps(result, indent=2, default=str)}]})
+    return _result(msg_id, {})
 
 
 def serve(tools: Timesheet, stdin=None) -> None:
-    """The stdio JSON-RPC loop. Separated from `main` so a test can drive it over a pipe."""
+    """The stdio loop: one JSON-RPC message per line. For tests and local use."""
     for line in (stdin if stdin is not None else sys.stdin):
         line = line.strip()
         if not line:
@@ -202,36 +269,150 @@ def serve(tools: Timesheet, stdin=None) -> None:
             msg = json.loads(line)
         except ValueError:
             continue
-        method, msg_id = msg.get("method"), msg.get("id")
+        response = handle(tools, msg)
+        if response is not None:
+            sys.stdout.write(json.dumps(response) + "\n")
+            sys.stdout.flush()
 
-        if method == "initialize":
-            _reply(msg_id, {
-                "protocolVersion": msg.get("params", {}).get("protocolVersion",
-                                                             PROTOCOL_VERSION),
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION}})
-        elif method == "tools/list":
-            _reply(msg_id, {"tools": TOOLS})
-        elif method == "tools/call":
-            params = msg.get("params", {})
-            name, args = params.get("name"), params.get("arguments") or {}
-            try:
-                result = tools.call(name, args)
-            except KeyError:
-                _error(msg_id, "no such tool: %s" % name)
-            except Refusal as refusal:
-                _error(msg_id, "refused: %s" % refusal)
-            except Exception as exc:                                      # noqa: BLE001
-                # A failed call is an answer the agent relays ("I could not reach the sheet"),
-                # not a dead session. It also never reads as success: a write that raised is
-                # reported as not done.
-                logger.warning("tool %s failed: %s", name, exc)
-                _error(msg_id, "failed, nothing recorded: %s" % exc)
+
+# --- http ---------------------------------------------------------------------------------------
+
+def check_token(token: str | None) -> str:
+    """The configured token, or a `ValueError` — which is what stops the server starting."""
+    if not token:
+        raise ValueError(f"{ENV_TOKEN} is not set; refusing to serve without it")
+    if len(token) < MIN_TOKEN_LENGTH:
+        raise ValueError(f"{ENV_TOKEN} is shorter than {MIN_TOKEN_LENGTH} characters; "
+                         "refusing to serve")
+    return token
+
+
+def authorized(header: str | None, token: str) -> bool:
+    """`Authorization: Bearer <token>`, compared in constant time."""
+    scheme, _, presented = (header or "").partition(" ")
+    return scheme.lower() == "bearer" and hmac.compare_digest(
+        presented.strip().encode("utf-8", "replace"), token.encode())
+
+
+def http_server(address: tuple[str, int], tools: Timesheet,
+                token: str | None) -> http.server.ThreadingHTTPServer:
+    """The listener, not yet serving. Raises `ValueError` on a missing or short token, so
+    there is no way to construct one that is open."""
+    token = check_token(token)
+    # One call at a time. `record` reads the cell and then writes it; two answers for the same
+    # day arriving together must not both find it empty.
+    lock = threading.Lock()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        timeout = SOCKET_TIMEOUT_SECONDS
+
+        def version_string(self) -> str:
+            # The default names the Python version to anyone who asks, unauthenticated.
+            return "reconciler-timesheet-mcp"
+
+        def _send(self, status: int, body: dict | None = None, **headers) -> None:
+            raw = json.dumps(body).encode() if body is not None else b""
+            self.send_response(status)
+            if raw:
+                self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            for name, value in headers.items():
+                self.send_header(name.replace("_", "-"), value)
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _path(self) -> str:
+            return self.path.split("?", 1)[0]
+
+        def _guard(self) -> bool:
+            """True when this `/mcp` request may proceed. Otherwise 401, and the connection is
+            closed with whatever body it carried left unread."""
+            if authorized(self.headers.get("Authorization"), token):
+                return True
+            self.close_connection = True
+            self._send(401, {"error": "unauthorized"}, WWW_Authenticate="Bearer",
+                       Connection="close")
+            return False
+
+        def do_GET(self) -> None:                                         # noqa: N802
+            path = self._path()
+            if path == HEALTH_PATH:
+                # The process is up and its config parsed. Says nothing about Google, and
+                # nothing about the timesheet: it is the one route that needs no token.
+                self._send(200, {"status": "ok"})
+            elif path == MCP_PATH:
+                if self._guard():
+                    # No SSE stream to open: this server only ever answers a POST.
+                    self._send(405, {"error": "method not allowed"}, Allow="POST")
             else:
-                _reply(msg_id, {"content": [{"type": "text",
-                                             "text": json.dumps(result, indent=2, default=str)}]})
-        elif msg_id is not None:
-            _reply(msg_id, {})
+                self._send(404, {"error": "not found"})
+
+        def do_POST(self) -> None:                                        # noqa: N802
+            if self._path() != MCP_PATH:
+                self.close_connection = True
+                self._send(404, {"error": "not found"}, Connection="close")
+                return
+            if not self._guard():                 # BEFORE the body is read
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or "")
+            except ValueError:
+                self.close_connection = True
+                self._send(411, {"error": "Content-Length is required"}, Connection="close")
+                return
+            if not 0 < length <= MAX_BODY_BYTES:
+                self.close_connection = True
+                self._send(413, {"error": "body too large or empty"}, Connection="close")
+                return
+            try:
+                msg = json.loads(self.rfile.read(length))
+            except ValueError:
+                self._send(400, {"jsonrpc": "2.0", "id": None,
+                                 "error": {"code": -32700, "message": "parse error"}})
+                return
+            if not isinstance(msg, dict):
+                self._send(400, {"jsonrpc": "2.0", "id": None,
+                                 "error": {"code": -32600,
+                                           "message": "one JSON-RPC message per request"}})
+                return
+            with lock:
+                response = handle(tools, msg)
+            if response is None:
+                self._send(202)                   # a notification: accepted, nothing to say
+            else:
+                self._send(200, response)
+
+        def _refuse_method(self) -> None:
+            if self._path() == MCP_PATH and not self._guard():
+                return
+            self.close_connection = True
+            self._send(405, {"error": "method not allowed"}, Allow="POST", Connection="close")
+
+        do_PUT = do_DELETE = do_PATCH = _refuse_method                    # noqa: N815
+
+        def log_message(self, format, *args) -> None:                     # noqa: A002
+            """Deliberately NOT the default, and never a header: method, path without its
+            query, status and where the call came from. The forwarded address is logged
+            because whether the ingress passes the real one decides if an allow-list is
+            possible."""
+            status = args[1] if len(args) > 1 else "-"
+            logger.info("%s %s %s from %s (forwarded-for %s)",
+                        getattr(self, "command", "-"),
+                        self._path() if getattr(self, "path", None) else "-", status,
+                        self.client_address[0], self.headers.get("X-Forwarded-For", "-")
+                        if getattr(self, "headers", None) else "-")
+
+    server = http.server.ThreadingHTTPServer(address, Handler)
+    server.daemon_threads = True
+    return server
+
+
+def _address(text: str) -> tuple[str, int]:
+    host, sep, port = text.rpartition(":")
+    if not sep or not host or not port.isdigit():
+        raise argparse.ArgumentTypeError("expected HOST:PORT, e.g. 0.0.0.0:8080")
+    return host, int(port)
 
 
 def load_spec(path: pathlib.Path) -> timesheet.Spec:
@@ -244,7 +425,15 @@ def load_spec(path: pathlib.Path) -> timesheet.Spec:
 
 
 def main(argv=None) -> int:
-    logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
+    parser = argparse.ArgumentParser(
+        prog="reconciler-timesheet-mcp",
+        description="The cleaning timesheet's MCP server. stdio by default.")
+    parser.add_argument("--http", metavar="HOST:PORT", type=_address,
+                        help=f"serve MCP over HTTP on this address (needs {ENV_TOKEN})")
+    options = parser.parse_args(argv)
+
+    logging.basicConfig(level=logging.INFO if options.http else logging.WARNING,
+                        stream=sys.stderr, format="%(asctime)s %(name)s %(message)s")
     missing = [v for v in (ENV_KEY, ENV_SPREADSHEET) if not os.environ.get(v)]
     if missing:
         sys.stderr.write(f"{' and '.join(missing)} not set\n")
@@ -253,10 +442,17 @@ def main(argv=None) -> int:
     try:
         spec = load_spec(path)
         sheet = GoogleSheets.from_env(os.environ)
+        tools = Timesheet(spec, sheet)
+        if not options.http:
+            serve(tools)
+            return 0
+        server = http_server(options.http, tools, os.environ.get(ENV_TOKEN))
     except (OSError, ValueError) as exc:
         sys.stderr.write(f"{exc}\n")
         return 2
-    serve(Timesheet(spec, sheet))
+    logger.info("serving timesheet %r on %s:%d", spec.name, *options.http)
+    with server:
+        server.serve_forever()
     return 0
 
 

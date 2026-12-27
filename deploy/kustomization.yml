@@ -24,6 +24,7 @@ resources:
   - operator/senderpurge-newsletters.yml
   - operator/process-dreamhost-invoice.yml
   - operator/cleaningtimesheet-home.yml
+  - operator/timesheet-mcp.yml
 
 # The image tag is pinned here, on deploy-state only, by .github/workflows/publish.yml.
 # `sha-bootstrap` on main is a placeholder that never deploys: Argo CD tracks deploy-state.
@@ -39,3 +40,11 @@ configMapGenerator:
     namespace: aware-reconciler
     files:
       - mysql-ca.pem=kustomize/base/reconciler/mysql-ca.pem
+  # The CleaningTimesheet object, a second time: applied above as a resource for the operator,
+  # and mounted here as a FILE for the timesheet MCP service, which reads its config from it
+  # (the image carries no deploy/ directory, and the pod has no access to the API). One authored
+  # copy; a changed spec changes the hash and rolls the service.
+  - name: cleaningtimesheet-home
+    namespace: aware-reconciler
+    files:
+      - cleaningtimesheet-home.yml=operator/cleaningtimesheet-home.yml

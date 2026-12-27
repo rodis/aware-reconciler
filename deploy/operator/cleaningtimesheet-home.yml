@@ -1,8 +1,8 @@
 # The cleaning hours: Mondays and most Tuesdays, asked about on Telegram by the agent, recorded
 # in the per-year spreadsheet, recapped by mail on the 1st.
 #
-# READ TWICE, by two programs: the operator (as this object, from the cluster) and the agent
-# host's `reconciler-timesheet-mcp` (as this FILE, from its checkout — CLEANING_TIMESHEET_OBJECT).
+# READ TWICE, by two programs: the operator (as this object, from the cluster) and the timesheet
+# MCP service (as this FILE, mounted from a generated ConfigMap — CLEANING_TIMESHEET_OBJECT).
 # One authored copy of the work days, the zone and the header names, so the controller that asks
 # and the tool that records cannot disagree about which days are expected.
 #

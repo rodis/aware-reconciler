@@ -1,0 +1,121 @@
+# The cleaning timesheet's MCP write tool, as a service (owner, 2026-12-27: the agent only talks;
+# logic, keys and services live in the cluster). The agent host holds this URL and one token.
+#
+# THE ONE POD IN THIS NAMESPACE THE INTERNET CAN REACH, and everything below follows from that:
+#
+# - A separate Deployment, not a container in the operator pod: a crash or restart of either
+#   leaves the other running.
+# - Three secrets by `secretKeyRef`, NOT `envFrom`. `reconciler-credentials` also holds the MySQL
+#   DSN and the relay token, and none of that belongs in a process that parses requests from
+#   outside.
+# - No service-account token. The pod never talks to the Kubernetes API: its config is the
+#   operator's own object, mounted as a file.
+# - Only `/mcp` is routed outside; `/healthz` is for the kubelet.
+#
+# The server refuses to START without TIMESHEET_MCP_TOKEN (32+ characters), so a missing secret
+# is a pod that does not come up — never an endpoint that comes up open.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: timesheet-mcp
+  namespace: aware-reconciler
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: timesheet-mcp}
+  template:
+    metadata:
+      labels: {app: timesheet-mcp}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+      containers:
+        - name: timesheet-mcp
+          image: ghcr.io/rodis/aware-reconciler
+          # `python -m`, not the `reconciler-timesheet-mcp` console script: the image copies
+          # `src/` onto PYTHONPATH and never installs the project, so no console script exists
+          # in it. Same module, same `main`.
+          command:
+            - python
+            - -m
+            - reconciler.timesheet_mcp
+            - --http
+            - 0.0.0.0:8080
+          ports:
+            - {name: http, containerPort: 8080}
+          # Up, and its config parsed. Says nothing about Google: a Sheets outage must not
+          # restart a pod that would answer "I could not reach the sheet" perfectly well.
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            initialDelaySeconds: 5
+            periodSeconds: 30
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+          env:
+            - name: GOOGLE_SHEETS_SA_JSON
+              valueFrom:
+                secretKeyRef: {name: reconciler-credentials, key: GOOGLE_SHEETS_SA_JSON}
+            - name: CLEANING_SPREADSHEET_ID
+              valueFrom:
+                secretKeyRef: {name: reconciler-credentials, key: CLEANING_SPREADSHEET_ID}
+            - name: TIMESHEET_MCP_TOKEN
+              valueFrom:
+                secretKeyRef: {name: reconciler-credentials, key: TIMESHEET_MCP_TOKEN}
+            # The SAME object the operator runs, mounted from the ConfigMap generated in
+            # deploy/kustomization.yml. Its content-hashed name rolls this pod when the spec
+            # changes.
+            - {name: CLEANING_TIMESHEET_OBJECT, value: /etc/timesheet/cleaningtimesheet-home.yml}
+            - {name: PYTHONUNBUFFERED, value: "1"}
+          volumeMounts:
+            - {name: timesheet-object, mountPath: /etc/timesheet, readOnly: true}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 10m, memory: 64Mi}
+            limits: {cpu: 250m, memory: 192Mi}
+      volumes:
+        - name: timesheet-object
+          configMap:
+            name: cleaningtimesheet-home
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: timesheet-mcp
+  namespace: aware-reconciler
+spec:
+  selector: {app: timesheet-mcp}
+  ports:
+    - {name: http, port: 80, targetPort: http}
+---
+# `*.prod.rods.me` is wildcard DNS, so this host needs no record. No IP allow-list, on purpose:
+# whether the ingress controller sees the real client address is unverified, and a wrong guess
+# refuses every call. The bearer token is the control; the service logs the address it sees.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: timesheet-mcp
+  namespace: aware-reconciler
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts: [timesheet-mcp.prod.rods.me]
+      secretName: timesheet-mcp-tls
+  rules:
+    - host: timesheet-mcp.prod.rods.me
+      http:
+        paths:
+          # Exact: `/mcp` and nothing under or beside it. `/healthz` is not reachable outside.
+          - path: /mcp
+            pathType: Exact
+            backend:
+              service:
+                name: timesheet-mcp
+                port: {name: http}
