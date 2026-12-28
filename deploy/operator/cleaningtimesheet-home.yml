@@ -15,8 +15,10 @@
 #
 # The spreadsheet id is NOT here: this repo is public. It is CLEANING_SPREADSHEET_ID.
 #
-# `dryRun: true`: reads the sheet and reports what it would create and ask; creates no tab,
-# tells nobody, writes nothing.
+# `dryRun: false` — it ACTS (go-live). From `startDate` on it creates the year's tab and
+# `_agent` when they do not exist, asks about hours, sends each month's recap and asks about its
+# payment, and records each in `_agent`. Before `startDate` a pass does nothing at all: the
+# sheet is not even read. Set it back to `true` to make it read and report only.
 apiVersion: aware.rods.me/v1
 kind: CleaningTimesheet
 metadata:
@@ -40,4 +42,4 @@ spec:
     hours: cleaning-hours
     recap: cleaning-pay-recap
     payAsk: cleaning-pay-ask
-  dryRun: true
+  dryRun: false
