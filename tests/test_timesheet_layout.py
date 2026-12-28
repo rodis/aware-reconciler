@@ -65,11 +65,11 @@ def test_other_work_days_make_other_rows():
 def test_the_headers_are_row_1_in_the_documented_order():
     rows = layout.year_tab(2027, MON_TUE)
     assert rows[0] == ["date", "day", "hours", "note", None, "month", "total hours", "rate",
-                       "amount"]
+                       "amount", "paid"]
     assert [layout.COLUMNS[i] for i in (layout.DATE, layout.DAY, layout.HOURS, layout.NOTE,
                                         layout.MONTH, layout.TOTAL_HOURS, layout.RATE,
-                                        layout.AMOUNT)] == [
-        "date", "day", "hours", "note", "month", "total hours", "rate", "amount"]
+                                        layout.AMOUNT, layout.PAID)] == [
+        "date", "day", "hours", "note", "month", "total hours", "rate", "amount", "paid"]
     assert set(layout.DAY_HEADERS.values()) | set(layout.MONTH_HEADERS.values()) < set(
         layout.COLUMNS)
 
@@ -210,3 +210,22 @@ def test_an_empty_or_short_read_back_is_a_problem_not_a_crash():
     assert layout.year_tab_problems([], 2027, MON_TUE)
     assert layout.year_tab_problems([list(layout.COLUMNS)], 2027, MON_TUE)
     assert agent_tab() == computed(layout.agent_tab())
+
+
+def test_paid_is_the_tenth_column_empty_and_already_a_date_for_each_month_only():
+    """The payment tool writes a serial number raw; the cell must already be a date for the
+    owner to read it as one. Nothing is in it when the tab is created."""
+    rows = layout.year_tab(2027, MON_TUE)
+    assert layout.PAID == 9 and layout.MONTH_HEADERS["paid"] == "paid"
+    paid = column(rows, layout.PAID)
+    assert paid[:12] == [layout.EmptyDate(layout.DATE_PATTERN)] * 12
+    assert all(value is None for value in paid[12:])          # `Total` and below: nothing
+    # As a plan reads a tab that does not exist yet: empty, so every month is unpaid.
+    blank = layout.as_blank_read(rows)
+    assert all(row[layout.PAID] == "" for row in blank[1:])
+
+
+def test_a_tab_read_back_without_the_paid_header_is_not_as_written():
+    grid = layout.as_blank_read(layout.year_tab(2027, MON_TUE))
+    grid[0][layout.PAID] = ""
+    assert "not the headers" in layout.year_tab_problems(grid, 2027, MON_TUE)[0]

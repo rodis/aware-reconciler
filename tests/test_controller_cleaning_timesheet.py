@@ -12,11 +12,10 @@ import pytest
 import yaml
 
 from reconciler import app, timesheet
-from reconciler.adapters.mail import ConsoleMailer
 from reconciler.app import ConfigurationError, RunOptions
 from reconciler.controllers import cleaning_timesheet
 from reconciler import timesheet_layout as layout
-from timesheet_fakes import SPEC, FakeAgent, FakeMailer, FakeSheet, agent_tab, d, year_tab, zurich
+from timesheet_fakes import SPEC, FakeAgent, FakeSheet, agent_tab, d, serial, year_tab, zurich
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CRD = yaml.safe_load((ROOT / "deploy/crds/cleaningtimesheet.yml").read_text())
@@ -33,8 +32,12 @@ SPEC_2027 = {**SPEC, "startDate": "2027-01-01"}
 FIRST_TUESDAY = zurich(2027, 1, 5, 19)
 
 
-def sheet(hours=None, agent=None, months=MONTHS):
-    return FakeSheet({"2026": year_tab({**NOV, **DEC} if hours is None else hours, months),
+NOV_PAID = {11: serial(d("2026-12-03"))}
+
+
+def sheet(hours=None, agent=None, months=MONTHS, paid=None):
+    return FakeSheet({"2026": year_tab({**NOV, **DEC} if hours is None else hours, months,
+                                       paid=paid),
                       "_agent": agent_tab(agent)})
 
 
@@ -45,37 +48,47 @@ def run(spec, book, *, dry_run, now):
 
 @pytest.fixture
 def ports(monkeypatch):
-    """A wired agent and mailer, so a non-dry pass can run with no environment."""
-    agent, mailer = FakeAgent(), FakeMailer()
+    """A wired agent, so a non-dry pass can run with no environment — and a mail port that
+    blows up if anything so much as asks for it: this service sends no mail."""
+    agent, asked_for = FakeAgent(), []
+
+    def no_mail(options):
+        asked_for.append(options)
+        raise AssertionError("the cleaning timesheet constructed a mail port")
+
     monkeypatch.setattr(app, "agent_for", lambda options: agent)
-    monkeypatch.setattr(app, "mailer_for", lambda options: mailer)
-    return agent, mailer
+    monkeypatch.setattr(app, "mailer_for", no_mail)
+    return agent, asked_for
 
 
 # --- the composition ------------------------------------------------------------------------
 
 def test_a_dry_run_reads_and_performs_nothing(ports):
-    agent, mailer = ports
+    agent, _ = ports
     book = sheet()
     plan = app.cleaning_timesheet(SPEC, name="home", options=RunOptions(dry_run=True),
                                   now=EVENING, sheet=book)
     # It SAW everything a real pass would act on ...
-    assert plan.ask and plan.recap.state == timesheet.RECAP_DUE
+    assert plan.ask and plan.recap_due and plan.recap.state == timesheet.RECAP_DUE
     # ... and did none of it: no ask, no `_agent` write, no recap.
-    assert agent.calls == [] and mailer.sent == []
-    assert book.untouched
-    assert not plan.asked and not plan.recap_sent
+    assert agent.calls == [] and book.untouched
+    assert not plan.asked and plan.recaps_sent == [] and not plan.pay_asked
+
+    # The same for the pay question.
+    unpaid = sheet(agent={"2026-11": ("", "2026-12-01T09:00:00+01:00")})
+    plan = app.cleaning_timesheet(SPEC, name="home", options=RunOptions(dry_run=True),
+                                  now=EVENING, sheet=unpaid)
+    assert plan.pay_ask and agent.calls == [] and unpaid.untouched
 
 
 def test_a_real_pass_asks_then_recaps_and_records_each_after_its_act(ports):
-    agent, mailer = ports
+    agent, _ = ports
     book = sheet()
     plan = app.cleaning_timesheet(SPEC, name="home", options=RunOptions(dry_run=False),
                                   now=EVENING, sheet=book)
-    assert [route for route, _ in agent.calls] == ["cleaning-hours"]
-    assert len(mailer.sent) == 1
+    assert [route for route, _ in agent.calls] == ["cleaning-hours", "cleaning-pay-recap"]
     assert [row[0] for _, row in book.appended] == ["2026-12-21", "2026-12-22", "2026-11"]
-    assert plan.asked and plan.recap_sent
+    assert plan.asked and plan.recaps_sent == ["2026-11"]
     # Only `_agent` was touched: the controller never writes the owner's tab.
     assert {tab for tab, _ in book.appended} == {"_agent"} and book.written == []
 
@@ -86,7 +99,49 @@ def test_a_failed_ask_ends_the_pass_with_nothing_recorded(monkeypatch, ports):
     with pytest.raises(RuntimeError, match="unreachable"):
         app.cleaning_timesheet(SPEC, name="home", options=RunOptions(dry_run=False),
                                now=EVENING, sheet=book)
-    assert book.appended == [] and ports[1].sent == []
+    assert book.untouched
+
+
+def test_no_mail_port_is_constructed_and_a_missing_mail_transport_fails_nothing(
+        monkeypatch, ports):
+    """The recap used to be a mail, and a pass with no transport configured was refused.
+    Everything now goes to the agent: the mail port is not looked at, wired or not."""
+    for name in ("MAIL_RELAY_URL", "MAIL_RELAY_TOKEN", "SMTP_HOST", "MAIL_TO"):
+        monkeypatch.delenv(name, raising=False)
+    agent, mail_asked_for = ports
+    for dry_run in (True, False):
+        plan = run(SPEC, sheet(), dry_run=dry_run, now=EVENING)
+    assert mail_asked_for == [] and plan.recaps_sent == ["2026-11"]
+    assert [route for route, _ in agent.calls] == ["cleaning-hours", "cleaning-pay-recap"]
+
+    import inspect
+    assert "mailer" not in inspect.signature(timesheet.carry_out).parameters
+    assert not hasattr(timesheet, "Mailer") and not hasattr(timesheet, "recap_mail")
+    source = inspect.getsource(app.cleaning_timesheet)
+    assert "mailer_for" not in source and "Mailer" not in source
+
+
+def test_the_pass_after_a_recap_asks_about_the_payment_and_a_paid_month_is_left_alone(ports):
+    agent, _ = ports
+    sent = {"2026-11": ("", "2026-12-27T09:00:00+01:00")}
+    done = {**DEC, "2026-12-21": 3, "2026-12-22": 0}
+    book = sheet(done, sent)
+    plan = run(SPEC, book, dry_run=False, now=EVENING)
+    assert agent.calls == [("cleaning-pay-ask", {
+        "event": "payment_outstanding", "months": str(serial(d("2026-11-01"))),
+        "amounts": "625"})]
+    assert book.written == [("_agent", 1, 1, "2026-12-27T19:00:00+01:00")] and plan.pay_asked
+    status = cleaning_timesheet._status(plan, dry_run=False)
+    assert status["unpaid"] == ["2026-11"] and status["recap"] == "2026-11 sent 2026-12-27, not paid"
+    assert "1 month(s) not paid; asked about the payment" in status["message"]
+
+    agent.calls.clear()
+    paid = sheet(done, sent, paid=NOV_PAID)
+    plan = run(SPEC, paid, dry_run=False, now=EVENING)
+    assert agent.calls == [] and paid.untouched
+    status = cleaning_timesheet._status(plan, dry_run=False)
+    assert status["unpaid"] == [] and status["recap"] == "2026-11 sent 2026-12-27, paid"
+    assert status["phase"] == "InSync" and "not paid" not in status["message"]
 
 
 def test_writes_on_without_the_sheet_is_a_configuration_error(monkeypatch, ports):
@@ -120,33 +175,23 @@ def test_an_unreadable_key_is_a_configuration_error_even_in_a_dry_run(monkeypatc
         app.cleaning_timesheet(SPEC, name="home", options=RunOptions(dry_run=True), now=EVENING)
 
 
-def test_writes_on_without_an_agent_or_a_mail_transport_fails_before_anything_is_sent(
-        monkeypatch):
-    agent = FakeAgent()
+def test_writes_on_without_an_agent_fails_before_anything_is_sent(monkeypatch):
     book = sheet()
     monkeypatch.setattr(app, "agent_for", lambda options: None)
     with pytest.raises(ConfigurationError, match="AGENT_WEBHOOK_URL"):
         app.cleaning_timesheet(SPEC, name="home", options=RunOptions(dry_run=False),
                                now=EVENING, sheet=book)
-
-    # `mailer_for` falls back to printing when nothing is configured; that must not count as
-    # a recap sent — and must be found BEFORE the ask goes out.
-    monkeypatch.setattr(app, "agent_for", lambda options: agent)
-    monkeypatch.setattr(app, "mailer_for", lambda options: ConsoleMailer())
-    with pytest.raises(ConfigurationError, match="no mail transport"):
-        app.cleaning_timesheet(SPEC, name="home", options=RunOptions(dry_run=False),
-                               now=EVENING, sheet=book)
-    assert agent.calls == [] and book.appended == []
+    assert book.untouched
 
 
 # --- creating the tabs ----------------------------------------------------------------------
 
 def test_a_dry_run_creates_nothing_and_says_what_it_would(ports):
-    agent, mailer = ports
+    agent, _ = ports
     book = FakeSheet({})
     plan = run(SPEC_2027, book, dry_run=True, now=FIRST_TUESDAY)
     assert plan.create == {"2027": 2027, "_agent": None} and plan.created == []
-    assert book.untouched and agent.calls == [] and mailer.sent == []
+    assert book.untouched and agent.calls == []
 
     status = cleaning_timesheet._status(plan, dry_run=True)
     assert status["phase"] == "Outstanding"
@@ -157,7 +202,7 @@ def test_a_dry_run_creates_nothing_and_says_what_it_would(ports):
 
 
 def test_with_writes_on_missing_tabs_are_created_before_reading_then_the_pass_goes_on(ports):
-    agent, mailer = ports
+    agent, _ = ports
     book = FakeSheet({})
     plan = run(SPEC_2027, book, dry_run=False, now=FIRST_TUESDAY)
 
@@ -170,7 +215,7 @@ def test_with_writes_on_missing_tabs_are_created_before_reading_then_the_pass_go
     assert [row[0] for _, row in book.appended] == ["2027-01-04", "2027-01-05"]
     # After creation the controller never writes the year tab again.
     assert book.written == [] and book.written_together == []
-    assert mailer.sent == [] and plan.recap is None
+    assert plan.recap is None and plan.recaps == []
 
     status = cleaning_timesheet._status(plan, dry_run=False)
     assert status["message"].startswith("created tab '2027', '_agent'; 2 of 2 outstanding; asked")
@@ -211,10 +256,10 @@ def test_configuration_is_checked_before_a_tab_is_created(monkeypatch):
 
 
 def test_before_start_date_a_pass_does_nothing_at_all_even_with_writes_on(ports):
-    agent, mailer = ports
+    agent, _ = ports
     book = FakeSheet({})
     plan = run(SPEC_2027, book, dry_run=False, now=zurich(2026, 12, 29, 19))
-    assert book.untouched and book.reads == [] and agent.calls == [] and mailer.sent == []
+    assert book.untouched and book.reads == [] and agent.calls == []
     status = cleaning_timesheet._status(plan, dry_run=False)
     assert status["phase"] == "InSync" and status["expected"] == 0
     assert "nothing is expected before startDate" in status["message"]
@@ -235,14 +280,13 @@ def test_new_years_day_creates_the_new_tab_and_carries_the_rate(ports):
 
 # --- the rate -------------------------------------------------------------------------------
 
-def test_an_empty_rate_fails_the_pass_after_the_ask_and_mails_nothing(ports):
-    agent, mailer = ports
+def test_an_empty_rate_fails_the_pass_after_the_ask_and_sends_no_recap(ports):
+    agent, _ = ports
     book = sheet(months={11: (25, "", 0)})
-    with pytest.raises(timesheet.RateMissing) as caught:
+    with pytest.raises(timesheet.SheetError) as caught:
         run(SPEC, book, dry_run=False, now=EVENING)
-    assert mailer.sent == []
     # The ask went out and was recorded: an empty rate does not stop the daily question.
-    assert len(agent.calls) == 1
+    assert [route for route, _ in agent.calls] == ["cleaning-hours"]
     assert [row[0] for _, row in book.appended] == ["2026-12-21", "2026-12-22"]
 
     status = cleaning_timesheet._failed(caught.value)
@@ -254,9 +298,41 @@ def test_an_empty_rate_fails_the_pass_after_the_ask_and_mails_nothing(ports):
 
 def test_an_empty_rate_fails_a_dry_run_too_and_touches_nothing(ports):
     book = sheet(months={11: (25, "", 0)})
-    with pytest.raises(timesheet.RateMissing, match="the rate for 2026-11 is empty"):
+    with pytest.raises(timesheet.SheetError, match="the rate for 2026-11 is empty"):
         run(SPEC, book, dry_run=True, now=EVENING)
     assert book.untouched and ports[0].calls == []
+
+
+# --- the `paid` header ----------------------------------------------------------------------
+
+def test_an_existing_tab_without_a_paid_header_is_failed_naming_it_and_is_not_altered(ports):
+    """The controller never restructures a tab. The owner types the header, or deletes the
+    tab and lets it be created again; until then every pass says so."""
+    agent, _ = ports
+    grid = year_tab({**NOV, **DEC}, MONTHS, paid_header=False)
+    before = [row[:] for row in grid]
+    book = FakeSheet({"2026": grid, "_agent": agent_tab()})
+    with pytest.raises(timesheet.SheetError) as caught:
+        run(SPEC, book, dry_run=False, now=EVENING)
+    status = cleaning_timesheet._failed(caught.value)
+    assert status["phase"] == "Failed"
+    assert "header 'paid' not found in row 1 of tab '2026'" in status["message"]
+    # The hours question is not held up; the tab is exactly as it was.
+    assert status["message"].startswith("asked about 2026-12-21, 2026-12-22; ")
+    assert [route for route, _ in agent.calls] == ["cleaning-hours"]
+    assert book.tabs["2026"] == before and book.written == [] and book.created == []
+
+    dry = FakeSheet({"2026": [row[:] for row in before], "_agent": agent_tab()})
+    with pytest.raises(timesheet.SheetError, match="header 'paid' not found"):
+        run(SPEC, dry, dry_run=True, now=EVENING)
+    assert dry.untouched
+
+
+def test_a_tab_the_controller_creates_has_the_paid_header(ports):
+    book = FakeSheet({})
+    run(SPEC_2027, book, dry_run=False, now=FIRST_TUESDAY)
+    assert book.tabs["2027"][0][layout.PAID] == "paid"
+    run(SPEC_2027, book, dry_run=False, now=zurich(2027, 1, 5, 19, 10))    # and passes after
 
 
 # --- the guard that matters most ------------------------------------------------------------
@@ -309,15 +385,18 @@ def test_a_real_pass_status_says_what_it_did(ports):
     assert status["phase"] == "Outstanding"
     assert "asked" in status["message"] and "would" not in status["message"]
     assert "sent the 2026-11 recap" in status["message"]
-    assert status["recap"] == "2026-11 sent 2026-12-27"
+    assert status["recap"] == "2026-11 sent 2026-12-27, not paid"
+    assert status["unpaid"] == ["2026-11"]
     assert status["lastAsked"] == "2026-12-27T18:00:00+00:00"
 
 
 def test_everything_answered_is_in_sync_with_the_count_it_checked():
     done = {"2026-11": ("", "2026-12-01T09:10:00+01:00")}
-    status = status_of(sheet({**DEC, "2026-12-21": 3, "2026-12-22": 0}, done), dry_run=True)
+    status = status_of(sheet({**DEC, "2026-12-21": 3, "2026-12-22": 0}, done, paid=NOV_PAID),
+                       dry_run=True)
     assert status["phase"] == "InSync" and status["expected"] == 4
-    assert status["outstanding"] == [] and status["recap"] == "2026-11 sent 2026-12-01"
+    assert status["outstanding"] == [] and status["recap"] == "2026-11 sent 2026-12-01, paid"
+    assert status["unpaid"] == []
     assert "all 4 expected day(s) have hours" in status["message"]
 
 
@@ -342,7 +421,16 @@ def test_the_status_says_why_nothing_was_asked():
 
 def test_a_waiting_recap_names_the_days_it_waits_for():
     status = status_of(sheet({**NOV, "2026-11-30": ""}), dry_run=True, now=zurich(2026, 12, 1, 9))
-    assert status["recap"] == "2026-11 waiting on 2026-11-30"
+    assert status["recap"] == "2026-11 waiting on 2026-11-30" and status["unpaid"] == []
+
+
+def test_a_recap_due_before_the_pay_hour_says_it_waits_for_the_hour():
+    status = status_of(sheet(NOV), dry_run=True, now=zurich(2026, 12, 1, 8))
+    assert status["recap"] == "2026-11 due, sent after the hour"
+    assert "would send" not in status["message"]
+    later = status_of(sheet(NOV), dry_run=True, now=zurich(2026, 12, 1, 9))
+    assert later["recap"] == "2026-11 due (dry run, not sent)"
+    assert "would send the 2026-11 recap" in later["message"]
 
 
 def test_a_failure_is_a_status_with_a_timestamp_naming_what_is_missing():
@@ -369,12 +457,14 @@ def test_every_phase_and_status_key_exists_in_the_crd(ports):
     unread = timesheet.calendar_only(EVENING, timesheet.Spec.from_dict(SPEC, name="home"))
     samples = [status_of(sheet(), dry_run=True), status_of(sheet(), dry_run=False),
                status_of(sheet({**DEC, "2026-12-21": 1, "2026-12-22": 1},
-                               {"2026-11": ("", "2026-12-01T09:10:00+01:00")}), dry_run=True),
+                               {"2026-11": ("", "2026-12-01T09:10:00+01:00")}, paid=NOV_PAID),
+                         dry_run=True),
                cleaning_timesheet._status(unread), cleaning_timesheet._failed(RuntimeError("x"))]
     assert {s["phase"] for s in samples} == allowed
     for s in samples:
         assert set(s) <= set(declared), f"written but not declared: {set(s) - set(declared)}"
     assert declared["outstanding"]["type"] == "array" and declared["expected"]["type"] == "integer"
+    assert all("unpaid" in s for s in samples[:4]) and declared["unpaid"]["type"] == "array"
 
 
 # --- the CRD and the object -----------------------------------------------------------------
@@ -401,7 +491,13 @@ def test_the_crd_and_the_rule_agree_on_the_defaults():
     assert bare.ask_after_hour == crd["askAfterHour"]["default"]
     assert bare.timezone == crd["timezone"]["default"]
     assert bare.backfill_days == crd["backfillDays"]["default"]
-    assert bare.agent_route == crd["agentRoute"]["default"]
+    assert bare.pay_after_hour == crd["payAfterHour"]["default"]
+    routes = crd["routes"]["properties"]
+    assert (bare.routes.hours, bare.routes.recap, bare.routes.pay_ask) == (
+        routes["hours"]["default"], routes["recap"]["default"], routes["payAsk"]["default"])
+    assert set(routes) == set(timesheet.DEFAULT_ROUTES)
+    # An object with no `routes` at all still gets each route's default from the API server.
+    assert crd["routes"]["default"] == {}
     assert set(crd["workDays"]["items"]["enum"]) == set(timesheet.WEEKDAYS)
 
 
@@ -423,7 +519,10 @@ def test_the_header_fields_are_deleted_not_left_optional():
     CRD, the object, or the rule."""
     declared = set(SCHEMA["properties"]["spec"]["properties"])
     assert declared == {"startDate", "tabPattern", "workDays", "askAfterHour", "timezone",
-                        "backfillDays", "agentRoute", "dryRun"}
+                        "backfillDays", "payAfterHour", "routes", "dryRun"}
+    assert "agentRoute" not in OBJECT["spec"]
+    assert OBJECT["spec"]["routes"] == {"hours": "cleaning-hours", "recap": "cleaning-pay-recap",
+                                        "payAsk": "cleaning-pay-ask"}
     assert not {"headers", "summary"} & (declared | set(OBJECT["spec"]))
     text = (ROOT / "deploy/operator/cleaningtimesheet-home.yml").read_text()
     assert "REPLACE-ME" not in text and "monthNames" not in text

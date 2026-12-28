@@ -4,7 +4,7 @@ ADR 0012's second amendment: the reconciler tells the agent, the agent talks to 
 the conversation's outcome comes back through an MCP write tool. Until this module that last
 step existed only as a fixture. Here it is one cell of one spreadsheet.
 
-**Two tools, registered with the agent-tools service** (`registry.register_tool`), and listed
+**Three tools, registered with the agent-tools service** (`registry.register_tool`), and listed
 in `agent_tools/entrypoint.py`. This module holds what the tools DO; how they are served — the
 HTTP listener, the bearer token — is `agent_tools/server.py`, which knows nothing of this.
 
@@ -13,9 +13,10 @@ keeps it so. This module imports its rule (`timesheet`) and its adapter, never a
 never the reader.
 
 **It fails closed, and every refusal is an error the agent can relay — never a silent no-op.**
-One token opens every tool on the service, so what that token is worth here is exactly these
-four rules and no more: a number from 0 to 24 into an empty hours cell of an expected work day,
-at most 80 characters of plain text into that row's empty note cell, and reading that window.
+One token opens every tool on the service, so what that token is worth here is exactly this
+and no more: a number from 0 to 24 into an empty hours cell of an expected work day, at most 80
+characters of plain text into that row's empty note cell, today's date into the empty `paid`
+cell of a month whose recap was sent, and reading that window.
 
 1. the date is not one the calendar expects (the same `timesheet.observe` the controller uses);
 2. the sheet has no row for that date — a row is NEVER appended;
@@ -29,13 +30,21 @@ in the same request — and only if that cell is empty. A note cell that already
 is left alone: the hours are still recorded and the answer says the note was not. The hours
 rules above alone decide whether anything is written at all.
 
+**The yes to "did you make the payment?" is the third tool** (`record_cleaning_payment`), as
+closed as the first. It takes a month, `YYYY-MM`, and NOTHING else: no amount and no date — the
+tool stamps today, in the timesheet's zone, and the amount is whatever the sheet says. It
+refuses a month that has not ended or is before `startDate`, a month whose recap was never sent
+(nothing was asked), a month with no row in the months table, and a `paid` cell that already
+holds something. Otherwise it writes that one cell. An amount never passes through here in
+either direction: `get` lists unpaid months by key and quotes no money.
+
 **A date is required, so a guess cannot be recorded.** Working out which day an answer is about,
 and turning "3h30" or "she didn't come" into a number, is the agent's; the schema pins a
 `YYYY-MM-DD` string and a number in `0..24`, and this module checks both again itself rather
 than trusting whatever enforced the schema upstream.
 
 **Its config and credentials are resolved ON CALL, not at import.** A missing
-`GOOGLE_SHEETS_SA_JSON` is an `Unavailable` error from these two tools, naming the variable —
+`GOOGLE_SHEETS_SA_JSON` is an `Unavailable` error from these tools, naming the variable —
 not a server that will not start, which would take every other service's tools down too.
 
 **Its configuration is `deploy/operator/cleaningtimesheet-home.yml`** — the same object the
@@ -59,6 +68,7 @@ import re
 import yaml
 
 from reconciler import timesheet
+from reconciler import timesheet_layout as layout
 from reconciler.adapters.sheets import ENV_KEY, ENV_SPREADSHEET, GoogleSheets
 from reconciler.agent_tools.registry import Refusal, Unavailable, register_tool
 
@@ -70,6 +80,7 @@ DEFAULT_OBJECT = (pathlib.Path(__file__).resolve().parents[3]
 KIND = "CleaningTimesheet"
 
 DATE_PATTERN = r"^\d{4}-\d{2}-\d{2}$"
+MONTH_PATTERN = r"^\d{4}-(0[1-9]|1[0-2])$"
 MIN_HOURS, MAX_HOURS = 0, 24
 MAX_NOTE_LENGTH = 80
 NOTE_PATTERN = r"^[^\r\n]*$"
@@ -92,7 +103,10 @@ GET_TOOL = {
         "record_cleaning_hours. Never answer from memory. "
         "Cleaning hours have nothing to do with invoices or reconciler cycles: do not look "
         "for them with the cycle or invoice tools (list_cycles and the like), and never offer "
-        "to put them on an invoice. These two tools are the only ones for cleaning hours."
+        "to put them on an invoice. These two tools are the only ones for cleaning hours. "
+        "It also returns unpaid_months: the months whose recap was sent and whose payment the "
+        "owner has not confirmed yet. Call it first as well when the owner says they paid the "
+        "cleaner, to see which month that can be about, then use record_cleaning_payment."
     ),
     "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
 }
@@ -133,7 +147,37 @@ RECORD_TOOL = {
     },
 }
 
-TOOLS = [GET_TOOL, RECORD_TOOL]
+PAYMENT_TOOL = {
+    "name": "record_cleaning_payment",
+    "description": (
+        "Record that the owner PAID the cleaner for ONE month, by writing today's date into "
+        "that month's `paid` cell in the spreadsheet. Use it ONLY when the owner clearly "
+        "confirms they made the payment — for example a plain 'yes' to the question 'Did you "
+        "make the payment?'. 'Not yet', 'later', silence or anything unclear records nothing. "
+        "ALWAYS call get_cleaning_timesheet first, in this conversation, and read "
+        "unpaid_months: `month` is YYYY-MM and must be one of them. If more than one month is "
+        "unpaid and the owner does not say which, ASK which month — never guess a month. To "
+        "confirm several months, call this once per month. The tool takes no amount and no "
+        "date: it stamps today itself, and the amount is whatever the spreadsheet says — never "
+        "state, compute or correct an amount yourself. It refuses a month that has not ended, "
+        "a month whose recap was not sent yet, a month with no row in the sheet, and a month "
+        "already marked paid (it never overwrites: tell the owner to correct the sheet by "
+        "hand). A refusal comes back as an error; tell the owner what it said. This is a "
+        "record of what the owner said, not a payment: it moves no money, and it has nothing "
+        "to do with invoices or reconciler cycles."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "month": {"type": "string", "pattern": MONTH_PATTERN,
+                      "description": "The month that was paid, YYYY-MM."},
+        },
+        "required": ["month"],
+        "additionalProperties": False,
+    },
+}
+
+TOOLS = [GET_TOOL, RECORD_TOOL, PAYMENT_TOOL]
 
 
 def _dates(days) -> list[str]:
@@ -141,7 +185,7 @@ def _dates(days) -> list[str]:
 
 
 class Timesheet:
-    """The two tools, over a `timesheet.Sheet` port and a parsed spec.
+    """The three tools, over a `timesheet.Sheet` port and a parsed spec.
 
     Takes the port and the clock rather than building them, so every refusal is tested without
     a network — and so the only place a credential is read stays `from_env`.
@@ -153,7 +197,15 @@ class Timesheet:
         self._clock = clock or (lambda: datetime.datetime.now(datetime.UTC))
 
     def get(self) -> dict:
-        state = timesheet.observe(timesheet.Reader(self._sheet), self._spec, self._clock())
+        now = self._clock()
+        reader = timesheet.Reader(self._sheet)
+        state = timesheet.observe(reader, self._spec, now)
+        payment: dict = {}
+        try:
+            payment["unpaid_months"] = timesheet.unpaid_months(reader, self._spec, now)
+        except timesheet.SheetError as exc:
+            # The hours half must keep answering when the months table cannot be read.
+            payment = {"unpaid_months": [], "payment_problem": str(exc)}
         return {
             "timesheet": self._spec.name,
             "timezone": self._spec.timezone,
@@ -163,8 +215,11 @@ class Timesheet:
             "recorded": {d.isoformat(): v for d, v in sorted(state.values.items())},
             "notes": {d.isoformat(): n for d, n in sorted(state.notes.items())},
             "missing_rows": _dates(state.missing_rows),
+            **payment,
             "note": ("outstanding = expected days with an empty hours cell. missing_rows = "
-                     "expected days the sheet has no row for; those cannot be recorded here."),
+                     "expected days the sheet has no row for; those cannot be recorded here. "
+                     "unpaid_months = months (YYYY-MM) whose recap was sent and whose payment "
+                     "the owner has not confirmed."),
         }
 
     def record(self, date, hours, note=None) -> dict:
@@ -223,6 +278,40 @@ class Timesheet:
         return answer
 
 
+    def record_payment(self, month) -> dict:
+        if not isinstance(month, str) or not re.match(MONTH_PATTERN, month):
+            raise Refusal("month is required and must be YYYY-MM")
+        year, number = int(month[:4]), int(month[5:])
+        now = self._clock()
+        today = now.astimezone(self._spec.tz).date()
+        start = self._spec.start_date
+        if (year, number) < (start.year, start.month):
+            raise Refusal(f"{month} is before the timesheet starts ({start.isoformat()}); "
+                          "nothing written")
+        if (year, number) not in timesheet.ended_months(today, self._spec):
+            raise Refusal(f"{month} has not ended yet; nothing written")
+        # Read fresh, immediately before the write.
+        reader = timesheet.Reader(self._sheet)
+        try:
+            sent = timesheet.AgentTab.read(reader).get(month, "recap_sent_at")
+        except timesheet.MissingTab:
+            sent = None
+        if not sent:
+            raise Refusal(f"the recap for {month} has not been sent, so no payment was asked "
+                          "for; nothing written")
+        found = timesheet.find_month(reader, self._spec, year, number)
+        if found is None:
+            raise Refusal(f"the sheet has no row for {month} in its months table; a row is "
+                          "never added here. Nothing written")
+        if not timesheet.is_empty(found.paid):
+            raise Refusal(f"{month} is already marked paid; this tool never overwrites — a "
+                          "correction is made by hand in the sheet. Nothing written")
+        # A date, as the sheet keeps dates: a serial number, raw. Never text from the agent.
+        self._sheet.write_cell(found.tab, found.row, found.cols["paid"], layout.serial(today))
+        logger.info("recorded %s as paid on %s", month, today.isoformat())
+        return {"recorded": {"month": month, "paid": today.isoformat()}}
+
+
 # --- configuration, resolved on call --------------------------------------------------------
 
 def load_spec(path: pathlib.Path) -> timesheet.Spec:
@@ -279,3 +368,12 @@ def record_cleaning_hours(arguments: dict) -> dict:
     if "hours" not in arguments:
         raise Refusal("hours is required")
     return tools().record(arguments.get("date"), arguments["hours"], arguments.get("note"))
+
+
+@register_tool(PAYMENT_TOOL["name"], PAYMENT_TOOL["description"], PAYMENT_TOOL["inputSchema"])
+def record_cleaning_payment(arguments: dict) -> dict:
+    # No amount and no date can be passed, even by a caller that ignores the schema.
+    extra = sorted(set(arguments) - {"month"})
+    if extra:
+        raise Refusal(f"unknown argument(s): {', '.join(extra)}; this tool takes only month")
+    return tools().record_payment(arguments.get("month"))

@@ -6,12 +6,22 @@ The rule, as a desired state (task `cleaning-hours-timesheet`):
                   is past `askAfterHour`
     outstanding = the expected days whose hours cell is empty        (`0` is a value)
     ask         = tell the agent once per evening, naming ALL outstanding days
-    recap       = once a month, when the month that ended is complete or its gaps have aged out
+    recap       = once per ended month, when it is complete or its gaps have aged out, and its
+                  rate is there: the hours and the amount to pay, to the PAY topic
+    pay ask     = once a day while a recapped month's `paid` cell is empty, naming all of them
+
+Two conversations, one rule (owner, 2026-12-28): the hours question goes to one agent route,
+the recap and the pay question to two others. **There is no mail.** All three are POSTs to the
+agent port, and the two pay bodies carry the sheet's figures as the sheet displays them, so an
+amount is never composed here or by a model.
 
 **The sheet is the only state.** There is no stored reply: a day is outstanding until its cell
 has a value, so a hand-typed number simply answers it and a cleared cell is asked about again.
-The one thing this tier remembers is in the `_agent` tab — when it last asked, and that a
-month's recap went out — and both are only ever used to NOT repeat something.
+The one thing this tier remembers is in the `_agent` tab — when it last asked about a day,
+that a month's recap went out, and when it last asked about that month's payment — and all
+three are only ever used to NOT repeat something. That a month was PAID is not there: it is the
+`paid` cell beside the month's amount, the owner's own record, and clearing it restarts the
+question.
 
 **The tab is ours.** The controller creates one tab per year in the layout
 `timesheet_layout` describes, and `_agent` beside it, when they do not exist — in one
@@ -31,14 +41,14 @@ serial number (days since 1899-12-30) whatever locale or display format the owne
 
 `plan()` reads and decides and performs nothing — it is what a dry run prints; where a tab
 would have to be created it says so (`Plan.create`) and shows the pass as it would find that
-tab, every day unanswered. `create_tabs()` creates them. `carry_out()` performs a plan in the one order that is safe: the ask, then its `asked_at`; the mail, then its
-`recap_sent_at`. A record written before its act would mint "the owner was told" for a message
-nobody received (ADR 0012's trip-wire 7).
+tab, every day unanswered. `create_tabs()` creates them. `carry_out()` performs a plan in the
+one order that is safe: each POST, then its record — the hours ask and its `asked_at`, a recap
+and its `recap_sent_at`, the pay question and its `asked_at`. A record written before its act
+would mint "the owner was told" for a message nobody received (ADR 0012's trip-wire 7).
 """
 
 from __future__ import annotations
 
-import html
 import logging
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -58,6 +68,12 @@ __all__ = ["SERIAL_EPOCH"]                        # re-exported: tests and fakes
 WEEKDAYS = {"Mon": 0, "Tue": 1, "Wed": 2, "Thu": 3, "Fri": 4, "Sat": 5, "Sun": 6}
 
 EVENT_OUTSTANDING = "hours_outstanding"
+EVENT_RECAP = "month_recap"
+EVENT_PAYMENT = "payment_outstanding"
+NO_DAYS = "none"                                  # `unanswered` in a recap with none
+
+DEFAULT_ROUTES = {"hours": "cleaning-hours", "recap": "cleaning-pay-recap",
+                  "payAsk": "cleaning-pay-ask"}
 
 
 class SheetError(RuntimeError):
@@ -96,12 +112,32 @@ class Agent(Protocol):
         ...
 
 
-class Mailer(Protocol):
-    def send(self, *, subject: str, html: str, text: str) -> None:
-        ...
-
-
 # --- the spec ---------------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Routes:
+    """The agent's webhook routes, one per message. Two topics: `hours` is a conversation the
+    agent runs; `recap` and `pay_ask` are delivered as written, into the pay topic."""
+
+    hours: str
+    recap: str
+    pay_ask: str
+
+    @classmethod
+    def from_dict(cls, routes) -> Routes:
+        if not isinstance(routes, dict):
+            raise ValueError(f"routes must be a mapping of {sorted(DEFAULT_ROUTES)}")
+        unknown = sorted(set(routes) - set(DEFAULT_ROUTES))
+        if unknown:
+            raise ValueError(f"routes has unknown key(s) {', '.join(unknown)}; "
+                             f"expected {sorted(DEFAULT_ROUTES)}")
+        named = {**DEFAULT_ROUTES, **routes}
+        empty = [key for key, value in named.items()
+                 if not isinstance(value, str) or not value.strip()]
+        if empty:
+            raise ValueError(f"routes.{empty[0]} must be a route name")
+        return cls(hours=named["hours"], recap=named["recap"], pay_ask=named["payAsk"])
+
 
 @dataclass(frozen=True)
 class Spec:
@@ -116,7 +152,8 @@ class Spec:
     ask_after_hour: int
     timezone: str
     backfill_days: int
-    agent_route: str
+    routes: Routes
+    pay_after_hour: int = 9
 
     @classmethod
     def from_dict(cls, spec: dict, *, name: str) -> Spec:
@@ -132,6 +169,12 @@ class Spec:
             backfill = int(spec.get("backfillDays", 14))
             if backfill < 1:
                 raise ValueError("backfillDays must be at least 1")
+            pay_hour = int(spec.get("payAfterHour", 9))
+            if not 0 <= pay_hour <= 23:
+                raise ValueError("payAfterHour must be 0..23")
+            if "agentRoute" in spec:
+                # Ignoring it would send the ask to the default route without a word.
+                raise ValueError("agentRoute was replaced by routes.hours")
             start = spec["startDate"]
             if not isinstance(start, date):          # YAML reads an unquoted date as one
                 try:
@@ -153,7 +196,8 @@ class Spec:
                 ask_after_hour=hour,
                 timezone=spec.get("timezone", "Europe/Zurich"),
                 backfill_days=backfill,
-                agent_route=spec.get("agentRoute", "cleaning-hours"),
+                routes=Routes.from_dict(spec.get("routes") or {}),
+                pay_after_hour=pay_hour,
             )
         except KeyError as exc:
             raise ValueError(f"CleaningTimesheet {name!r}: spec is missing {exc}") from exc
@@ -198,9 +242,26 @@ def expected(now: datetime, spec: Spec) -> list[date]:
     return [d for d in days if d.weekday() in spec.work_days and d >= spec.start_date]
 
 
+def paying_hour(now: datetime, spec: Spec) -> bool:
+    """Past `payAfterHour`, local time: the controller passes all night, and a recap must not
+    arrive just after midnight on the 1st."""
+    return _local(now, spec).hour >= spec.pay_after_hour
+
+
 def previous_month(today: date) -> tuple[int, int]:
     end = today.replace(day=1) - timedelta(days=1)
     return end.year, end.month
+
+
+def ended_months(today: date, spec: Spec) -> list[tuple[int, int]]:
+    """Every month that has ended, from `startDate`'s month on, oldest first."""
+    last = previous_month(today)
+    year, month = spec.start_date.year, spec.start_date.month
+    out = []
+    while (year, month) <= last:
+        out.append((year, month))
+        year, month = (year + 1, 1) if month == 12 else (year, month + 1)
+    return out
 
 
 def month_key(year: int, month: int) -> str:
@@ -348,8 +409,9 @@ def read_days(reader: Reader, spec: Spec, days: list[date]) -> dict[date, Cell |
 
 @dataclass
 class AgentTab:
-    """The tier's own bookkeeping: one row per date (`asked_at`), one per month
-    (`recap_sent_at`). Read by header like everything else."""
+    """The tier's own bookkeeping: one row per date (`asked_at`: the hours ask), one per month
+    (`recap_sent_at`, and `asked_at`: the last pay question). Read by header like everything
+    else."""
 
     cols: dict[str, int]
     width: int
@@ -406,10 +468,10 @@ RECAP_NO_TAB = "no tab"                           # its year's tab does not exis
 
 @dataclass
 class Recap:
-    """Where last month's recap stands."""
+    """Where one ended month stands: its recap, and whether it was paid."""
 
     month: str                                    # "2026-11"
-    state: str                                    # sent | waiting | due
+    state: str                                    # sent | waiting | due | blocked | no tab
     sent_at: str | None = None
     # Unanswered days still inside the backfill window: the recap waits for them.
     waiting_on: list[date] = field(default_factory=list)
@@ -418,15 +480,39 @@ class Recap:
     no_row: list[date] = field(default_factory=list)
     days: dict[date, object] = field(default_factory=dict)
     # Quoted from the month's row AS DISPLAYED. Never recomputed: money stays in one place.
+    label: str | None = None                      # the `month` cell: "January 2027"
     hours: str | None = None
     rate: str | None = None
     amount: str | None = None
-    # December only: the `Total` row — the year's hours and the year's amount, as displayed.
-    year: int | None = None
+    # The `Total` row — the year's hours and amount so far, as displayed. In every recap.
     year_hours: str | None = None
     year_amount: str | None = None
-    # Why a `blocked` recap cannot go out. The pass fails with this.
+    # The `paid` cell, unformatted. Empty = the owner has not said the month was paid.
+    paid: object = ""
+    asked_at: str | None = None                   # the last pay question, from `_agent`
+    # Why the sheet could not be quoted for this month. A `blocked` recap fails the pass with
+    # it; so does a sent month whose row cannot be read.
     problem: str | None = None
+    tab_missing: bool = False
+
+    @property
+    def unpaid(self) -> bool:
+        """Recapped, readable, and nobody has said it was paid."""
+        return (self.state == RECAP_SENT and not self.tab_missing and self.problem is None
+                and is_empty(self.paid))
+
+    def body(self) -> dict:
+        """The recap, as facts: every figure a string exactly as the sheet displays it.
+
+        Every field is always there and never empty: the route's template is delivered as
+        rendered, and a missing field would reach the owner as a literal `{name}`. So no
+        unanswered days is the word `none`, which the sentence reads with.
+        """
+        unanswered = ", ".join(d.isoformat() for d in sorted(self.unanswered + self.no_row))
+        return {"event": EVENT_RECAP, "month": self.label, "hours": self.hours,
+                "rate": self.rate, "amount": self.amount,
+                "unanswered": unanswered or NO_DAYS,
+                "year_hours": self.year_hours, "year_amount": self.year_amount}
 
 
 @dataclass
@@ -439,6 +525,7 @@ class Plan:
     today: date
     expected: list[date]
     asking: bool = False                          # past `askAfterHour`, local time
+    paying: bool = False                          # past `payAfterHour`, local time
     # False when the sheet could not be read at all (a dry run with no credentials): only the
     # calendar half is filled in, and nothing below it is a claim about the sheet.
     observed: bool = True
@@ -455,11 +542,29 @@ class Plan:
     missing_rows: list[date] = field(default_factory=list)
     # The dates one ask would name — every outstanding one — or empty when no ask is due.
     ask: list[date] = field(default_factory=list)
-    recap: Recap | None = None
+    # Every ended month from `startDate` on, oldest first.
+    recaps: list[Recap] = field(default_factory=list)
+    # The recaps this pass would send: complete, quotable, and past `payAfterHour`.
+    recap_due: list[Recap] = field(default_factory=list)
+    # The months one pay question would name — every unpaid one — or empty when none is due.
+    pay_ask: list[Recap] = field(default_factory=list)
+    # What the sheet would not let this pass quote. The pass FAILS with these, after it has
+    # done everything it could: an empty rate must not hold up the hours ask.
+    blocked: list[str] = field(default_factory=list)
     last_asked: datetime | None = None
     asked: bool = False                           # set by `carry_out`
-    recap_sent: bool = False                      # set by `carry_out`
+    recaps_sent: list[str] = field(default_factory=list)  # set by `carry_out`
+    pay_asked: bool = False                       # set by `carry_out`
     agent_tab: AgentTab | None = None
+
+    @property
+    def recap(self) -> Recap | None:
+        """The month that ended last."""
+        return self.recaps[-1] if self.recaps else None
+
+    @property
+    def unpaid(self) -> list[Recap]:
+        return [recap for recap in self.recaps if recap.unpaid]
 
     def ask_body(self) -> dict:
         """Facts, never prose. `dates` is a comma-joined STRING: whether a webhook route's
@@ -467,12 +572,20 @@ class Plan:
         return {"event": EVENT_OUTSTANDING, "timesheet": self.timesheet,
                 "dates": ", ".join(d.isoformat() for d in self.ask), "count": len(self.ask)}
 
+    def pay_body(self) -> dict:
+        """The pay question: the unpaid months and their amounts, as the sheet displays them,
+        in the same order."""
+        return {"event": EVENT_PAYMENT,
+                "months": ", ".join(str(recap.label) for recap in self.pay_ask),
+                "amounts": ", ".join(str(recap.amount) for recap in self.pay_ask)}
+
 
 def calendar_only(now: datetime, spec: Spec) -> Plan:
     """The half of a plan that needs no sheet."""
     start, today = window(now, spec)
     return Plan(timesheet=spec.name, now=now, window_start=start, today=today,
-                expected=expected(now, spec), asking=asking_hour(now, spec), observed=False)
+                expected=expected(now, spec), asking=asking_hour(now, spec),
+                paying=paying_hour(now, spec), observed=False)
 
 
 def observe(reader: Reader, spec: Spec, now: datetime) -> Plan:
@@ -502,13 +615,21 @@ def plan(now: datetime, spec: Spec, sheet: Sheet) -> Plan:
 
     reader = Reader(sheet)
     create: dict[str, int | None] = {}
+    blocked: list[str] = []
     for year in tab_years(now, spec):
         tab = spec.tab_for(year)
         try:
-            reader.grid(tab)
+            grid = reader.grid(tab)
         except MissingTab:
             create[tab] = year
             reader.pretend(tab, layout.as_blank_read(layout.year_tab(year, spec.work_days)))
+            continue
+        try:
+            # Said as soon as the tab is read, not on the 1st when the first recap needs it:
+            # a tab that exists is never re-headed, so someone has to be told.
+            header_row(grid, layout.MONTH_HEADERS, tab)
+        except SheetError as exc:
+            blocked.append(str(exc))
     try:
         reader.grid(AGENT_TAB)
     except MissingTab:
@@ -520,63 +641,87 @@ def plan(now: datetime, spec: Spec, sheet: Sheet) -> Plan:
     result.agent_tab, result.create = agent_tab, create
     tz = spec.tz
 
-    asked = {key: when for key in agent_tab.rows
-             if (when := _instant(agent_tab.get(key, "asked_at")))}
-    result.last_asked = max(asked.values(), default=None)
+    def today_local(text: str | None) -> bool:
+        when = _instant(text)
+        return when is not None and when.astimezone(tz).date() == result.today
+
+    # Only the rows keyed by a date are hours asks; a month's `asked_at` is its pay question.
+    asked = [when for key in agent_tab.rows
+             if to_date(key) is not None and (when := _instant(agent_tab.get(key, "asked_at")))]
+    result.last_asked = max(asked, default=None)
 
     # Once per local day, and only in the evening: without the hour a day still outstanding at
     # midnight would be asked about again at 00:00.
-    def asked_today(day: date) -> bool:
-        when = asked.get(day.isoformat())
-        return when is not None and when.astimezone(tz).date() == result.today
-
     if (result.outstanding and result.asking
-            and not all(asked_today(d) for d in result.outstanding)):
+            and not all(today_local(agent_tab.get(d.isoformat(), "asked_at"))
+                        for d in result.outstanding)):
         result.ask = list(result.outstanding)
 
-    result.recap = _recap(reader, spec, agent_tab, result)
+    result.recaps = [_month(reader, spec, agent_tab, result, year, month)
+                     for year, month in ended_months(result.today, spec)]
+    for recap in result.recaps:
+        if recap.state == RECAP_BLOCKED:
+            blocked.append(f"the {recap.month} recap was not sent: {recap.problem}")
+        elif recap.state == RECAP_SENT and recap.problem and not recap.tab_missing:
+            blocked.append(f"{recap.month}: {recap.problem}")
+    result.blocked = list(dict.fromkeys(blocked))
+
+    if result.paying:
+        result.recap_due = [recap for recap in result.recaps if recap.state == RECAP_DUE]
+        # A month is asked about from the pass AFTER its recap went out — it is `sent` only
+        # once `recap_sent_at` is read back from the sheet — and then once a local day, with no
+        # end: "till I reply yes".
+        unpaid = result.unpaid
+        if unpaid and not all(today_local(recap.asked_at) for recap in unpaid):
+            result.pay_ask = unpaid
     return result
 
 
-def _recap(reader: Reader, spec: Spec, agent_tab: AgentTab, current: Plan) -> Recap | None:
-    year, month = previous_month(current.today)
-    if (year, month) < (spec.start_date.year, spec.start_date.month):
-        return None                               # that month is before the service began
+def _month(reader: Reader, spec: Spec, agent_tab: AgentTab, current: Plan,
+           year: int, month: int) -> Recap:
     key = month_key(year, month)
     sent_at = agent_tab.get(key, "recap_sent_at")
-    if sent_at:
-        return Recap(month=key, state=RECAP_SENT, sent_at=sent_at)
+    recap = Recap(month=key, state=RECAP_SENT if sent_at else RECAP_DUE, sent_at=sent_at,
+                  asked_at=agent_tab.get(key, "asked_at"))
 
     tab = spec.tab_for(year)
     try:
         reader.grid(tab)
+        missing, yet = tab in reader.pretended, " yet"
     except MissingTab:
-        return Recap(month=key, state=RECAP_NO_TAB, problem=f"tab {tab!r} does not exist")
-    if tab in reader.pretended:
-        return Recap(month=key, state=RECAP_NO_TAB, problem=f"tab {tab!r} does not exist yet")
-
-    recap = Recap(month=key, state=RECAP_DUE)
-    for day, found in read_days(reader, spec, work_days_in(year, month, spec)).items():
-        if found is not None and found.answered:
-            recap.days[day] = found.value
-        elif day >= current.window_start:
-            recap.waiting_on.append(day)
-        elif found is None:
-            recap.no_row.append(day)
-        else:
-            recap.unanswered.append(day)
-    if recap.waiting_on:
-        recap.state = RECAP_WAITING
+        missing, yet = True, ""
+    if missing:
+        # Never created here: a pass makes the tabs its window touches and no others. A month
+        # recapped long ago whose tab the owner removed is left in peace.
+        recap.tab_missing, recap.problem = True, f"tab {tab!r} does not exist{yet}"
+        if not sent_at:
+            recap.state = RECAP_NO_TAB
         return recap
+
     try:
+        if not sent_at:
+            for day, found in read_days(reader, spec, work_days_in(year, month, spec)).items():
+                if found is not None and found.answered:
+                    recap.days[day] = found.value
+                elif day >= current.window_start:
+                    recap.waiting_on.append(day)
+                elif found is None:
+                    recap.no_row.append(day)
+                else:
+                    recap.unanswered.append(day)
+            if recap.waiting_on:
+                recap.state = RECAP_WAITING
+                return recap
         month_figures(reader, spec, year, month, recap)
-    except RateMissing as exc:
-        recap.state, recap.problem = RECAP_BLOCKED, str(exc)
+    except SheetError as exc:
+        recap.problem = str(exc)
+        if not sent_at:
+            recap.state = RECAP_BLOCKED
     return recap
 
 
 class RateMissing(SheetError):
-    """The month's `rate` cell is empty: an amount of 0 must not be mailed as what to wire."""
+    """The month's `rate` cell is empty: an amount of 0 must not be sent as what to pay."""
 
 
 def month_rows(grid: list[list], cols: dict[str, int]) -> dict[tuple[int, int], list[int]]:
@@ -600,25 +745,56 @@ def total_row(grid: list[list], cols: dict[str, int]) -> int | None:
     return found[0] if len(found) == 1 else None
 
 
-def month_figures(reader: Reader, spec: Spec, year: int, month: int, recap: Recap) -> None:
-    """Fill a recap with the month's total hours, rate and amount — and in December the year's
-    — exactly as the sheet displays them. Raises `RateMissing` when the rate is empty."""
+@dataclass(frozen=True)
+class MonthRow:
+    """Where a month's row is in its year's tab, and what its `paid` cell holds."""
+
+    tab: str
+    row: int
+    cols: dict[str, int]
+    paid: object
+
+
+def find_month(reader: Reader, spec: Spec, year: int, month: int) -> MonthRow | None:
+    """The month's row in the months table, or None when the table has none for it. Raises
+    `SheetError` for a missing header (naming it) or a month that appears twice."""
     tab = spec.tab_for(year)
-    raw, shown = reader.grid(tab), reader.grid(tab, formatted=True)
+    raw = reader.grid(tab)
     cols = header_row(raw, layout.MONTH_HEADERS, tab)
-    key = month_key(year, month)
     at = month_rows(raw, cols).get((year, month), [])
     if not at:
+        return None
+    if len(at) > 1:
+        raise SheetError(f"{len(at)} rows for {month_key(year, month)} under "
+                         f"{layout.MONTH_HEADERS['month']!r} in tab {tab!r} "
+                         f"(rows {', '.join(str(r + 1) for r in at)})")
+    return MonthRow(tab, at[0], cols, cell(raw, at[0], cols["paid"]))
+
+
+def month_figures(reader: Reader, spec: Spec, year: int, month: int, recap: Recap) -> None:
+    """Fill a recap from the month's row, exactly as the sheet displays it: for a month whose
+    recap is still to go out, the hours, the rate, the amount and the year's totals; for one
+    already sent, what the pay question quotes — its name and its amount. And `paid`.
+
+    Raises `RateMissing` when a recap is due and the rate is empty.
+    """
+    key = month_key(year, month)
+    found = find_month(reader, spec, year, month)
+    tab = spec.tab_for(year)
+    if found is None:
         raise SheetError(f"no row for {key} under {layout.MONTH_HEADERS['month']!r} in "
                          f"tab {tab!r}")
-    if len(at) > 1:
-        raise SheetError(f"{len(at)} rows for {key} under {layout.MONTH_HEADERS['month']!r} in "
-                         f"tab {tab!r} (rows {', '.join(str(r + 1) for r in at)})")
-    row = at[0]
-    rate = cell(raw, row, cols["rate"])
-    if is_empty(rate) or rate == 0:
-        raise RateMissing(f"the rate for {key} is empty in tab {tab!r} (row {row + 1}, "
-                          f"{layout.MONTH_HEADERS['rate']!r}); type it and the recap goes out")
+    row, cols = found.row, found.cols
+    recap.paid = found.paid
+    to_send = recap.state != RECAP_SENT
+    if not to_send and not is_empty(found.paid):
+        return                                    # sent and paid: nothing left to quote
+    raw, shown = reader.grid(tab), reader.grid(tab, formatted=True)
+    if to_send:
+        rate = cell(raw, row, cols["rate"])
+        if is_empty(rate) or rate == 0:
+            raise RateMissing(f"the rate for {key} is empty in tab {tab!r} (row {row + 1}, "
+                              f"{layout.MONTH_HEADERS['rate']!r}); type it and the recap goes out")
 
     def quoted(at_row: int, name: str) -> str:
         text = str(cell(shown, at_row, cols[name])).strip()
@@ -627,15 +803,40 @@ def month_figures(reader: Reader, spec: Spec, year: int, month: int, recap: Reca
                              f"tab {tab!r}")
         return text
 
-    recap.hours, recap.rate, recap.amount = (quoted(row, "total_hours"), quoted(row, "rate"),
-                                             quoted(row, "amount"))
-    if month == 12:
-        total = total_row(raw, cols)
-        if total is None:
-            raise SheetError(f"no single {layout.TOTAL_LABEL!r} row under "
-                             f"{layout.MONTH_HEADERS['month']!r} in tab {tab!r}")
-        recap.year = year
-        recap.year_hours, recap.year_amount = quoted(total, "total_hours"), quoted(total, "amount")
+    recap.label, recap.amount = quoted(row, "month"), quoted(row, "amount")
+    if not to_send:
+        return
+    recap.hours, recap.rate = quoted(row, "total_hours"), quoted(row, "rate")
+    total = total_row(raw, cols)
+    if total is None:
+        raise SheetError(f"no single {layout.TOTAL_LABEL!r} row under "
+                         f"{layout.MONTH_HEADERS['month']!r} in tab {tab!r}")
+    recap.year_hours, recap.year_amount = quoted(total, "total_hours"), quoted(total, "amount")
+
+
+def unpaid_months(reader: Reader, spec: Spec, now: datetime) -> list[str]:
+    """The months a "yes, I paid" could be about: recap sent, `paid` empty. For the agent's
+    tool — the same rule the controller's pay question uses. Keys only (`2027-01`): an amount
+    reaches the owner from the sheet through the controller's template, never through a model.
+
+    With no `_agent` tab nothing was ever sent, so nothing is unpaid.
+    """
+    try:
+        agent_tab = AgentTab.read(reader)
+    except MissingTab:
+        return []
+    out = []
+    for year, month in ended_months(_local(now, spec).date(), spec):
+        key = month_key(year, month)
+        if not agent_tab.get(key, "recap_sent_at"):
+            continue
+        try:
+            found = find_month(reader, spec, year, month)
+        except MissingTab:
+            continue
+        if found is not None and is_empty(found.paid):
+            out.append(key)
+    return out
 
 
 # --- creating a tab ---------------------------------------------------------------------------
@@ -682,52 +883,17 @@ def create_tabs(result: Plan, spec: Spec, sheet: Sheet) -> list[str]:
     return created
 
 
-# --- the recap mail ---------------------------------------------------------------------------
-
-def _shown(value) -> str:
-    if isinstance(value, float) and value.is_integer():
-        return str(int(value))
-    return str(value)
-
-
-def recap_mail(recap: Recap) -> dict[str, str]:
-    """`subject`, `text` and `html` for the mail port."""
-    lines = [f"Cleaning hours for {recap.month}", "",
-             f"Total hours: {recap.hours}",
-             f"Rate:        {recap.rate}",
-             f"To wire:     {recap.amount}", ""]
-    if recap.year is not None:
-        lines += [f"The year {recap.year}",
-                  f"Total hours: {recap.year_hours}",
-                  f"Total paid:  {recap.year_amount}", ""]
-    if recap.days:
-        lines.append("Recorded:")
-        lines += [f"  {d.isoformat()}  {_shown(v)}" for d, v in sorted(recap.days.items())]
-    if recap.unanswered:
-        lines += ["", "Never answered — no hours were recorded for:"]
-        lines += [f"  {d.isoformat()}" for d in recap.unanswered]
-    if recap.no_row:
-        lines += ["", "No row in the sheet for:"]
-        lines += [f"  {d.isoformat()}" for d in recap.no_row]
-    lines += ["", "Every figure is quoted from the sheet as it displays it; "
-                  "the wire itself is yours."]
-    text = "\n".join(lines)
-    return {"subject": f"Cleaning hours {recap.month}: {recap.hours} h, {recap.amount}",
-            "text": text,
-            "html": f"<pre>{html.escape(text)}</pre>"}
-
-
 # --- performing a plan ------------------------------------------------------------------------
 
-def carry_out(result: Plan, spec: Spec, *, sheet: Sheet, agent: Agent, mailer: Mailer) -> Plan:
-    """Perform a plan: the ask, then the recap. Raises on the first failure.
+def carry_out(result: Plan, spec: Spec, *, sheet: Sheet, agent: Agent) -> Plan:
+    """Perform a plan: the hours ask, then each recap that is due, then the pay question.
+    Raises on the first failure.
 
-    A `blocked` recap is not sent and not recorded; the caller fails the pass with its
-    `problem` AFTER this returns, so an empty rate never stops the ask.
+    A `blocked` recap is not sent and not recorded; the caller fails the pass with
+    `Plan.blocked` AFTER this returns, so an empty rate never stops the ask.
 
-    Each record is written only AFTER its act returned. `agent.notify` and `mailer.send` raise
-    on refusal, so a failed ask leaves no `asked_at` and a failed mail no `recap_sent_at`, and
-    the next pass tries again.
+    Each record is written only AFTER its act returned. `agent.notify` raises on refusal, so a
+    failed POST leaves no `asked_at` and no `recap_sent_at`, and the next pass tries again.
     """
     if result.create:
         # The plan was drawn against tabs that do not exist. Acting on it would ask about a
@@ -736,18 +902,25 @@ def carry_out(result: Plan, spec: Spec, *, sheet: Sheet, agent: Agent, mailer: M
                            "create them and plan again")
     stamp = result.now.astimezone(spec.tz).isoformat(timespec="seconds")
     if result.ask:
-        agent.notify(route=spec.agent_route, body=result.ask_body())
+        agent.notify(route=spec.routes.hours, body=result.ask_body())
         result.asked = True
         for day in result.ask:
             result.agent_tab.record(sheet, day.isoformat(), "asked_at", stamp)
         result.last_asked = result.now
         logger.info("asked about %s", result.ask_body()["dates"])
 
-    recap = result.recap
-    if recap is not None and recap.state == RECAP_DUE:
-        mailer.send(**recap_mail(recap))
-        result.recap_sent = True
+    for recap in result.recap_due:
+        agent.notify(route=spec.routes.recap, body=recap.body())
         result.agent_tab.record(sheet, recap.month, "recap_sent_at", stamp)
         recap.state, recap.sent_at = RECAP_SENT, stamp
+        result.recaps_sent.append(recap.month)
         logger.info("sent the %s recap", recap.month)
+
+    if result.pay_ask:
+        agent.notify(route=spec.routes.pay_ask, body=result.pay_body())
+        result.pay_asked = True
+        for recap in result.pay_ask:
+            result.agent_tab.record(sheet, recap.month, "asked_at", stamp)
+        logger.info("asked about the payment for %s",
+                    ", ".join(recap.month for recap in result.pay_ask))
     return result

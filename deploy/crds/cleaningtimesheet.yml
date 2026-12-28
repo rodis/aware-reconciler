@@ -8,9 +8,14 @@
 # mint ~108 cycles a year to carry one number each, and its monthly half ("every work day of
 # the month has an answer") is not expressible in a stage DAG at all.
 #
+# Two conversations (owner, 2026-12-28): the daily hours question, and — in another topic —
+# each ended month's recap with the amount to pay, followed by "did you make the payment?" once
+# a day until the month's `paid` cell has a value. All three are POSTs to the agent's webhook
+# routes. There is no mail.
+#
 # What is NOT here, on purpose: the spreadsheet id (this repo is public — it is the env var
-# CLEANING_SPREADSHEET_ID), a chat id or an allow-list (the agent owns the conversation), and a
-# recap address (the mail port's MAIL_TO is the owner).
+# CLEANING_SPREADSHEET_ID), and a chat id, a topic id or an allow-list (the agent host owns
+# where a route delivers).
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
@@ -74,20 +79,49 @@ spec:
                   type: integer
                   description: >-
                     How far back an unanswered day is still chased. Also how long a month's recap
-                    waits for its last days before going out and naming them.
+                    waits for its last days before going out and naming them. The pay question
+                    has no such limit: it is asked until `paid` has a value.
                   minimum: 1
                   maximum: 92
                   default: 14
-                agentRoute:
-                  type: string
-                  description: The agent's webhook route the ask is POSTed to.
-                  pattern: '^[a-z0-9][a-z0-9-]*$'
-                  default: cleaning-hours
+                payAfterHour:
+                  type: integer
+                  description: >-
+                    Local hour before which no recap and no pay question goes out. The
+                    controller passes all night; without this a recap would arrive just after
+                    midnight on the 1st. Each is at most one per local day.
+                  minimum: 0
+                  maximum: 23
+                  default: 9
+                routes:
+                  type: object
+                  description: >-
+                    The agent's webhook routes, one per message. `hours` starts a conversation;
+                    `recap` and `payAsk` are delivered as their template renders them, so the
+                    figures go from the sheet to the owner without passing through a model.
+                  default: {}
+                  properties:
+                    hours:
+                      type: string
+                      description: The daily hours question.
+                      pattern: '^[a-z0-9][a-z0-9-]*$'
+                      default: cleaning-hours
+                    recap:
+                      type: string
+                      description: A month's recap, once.
+                      pattern: '^[a-z0-9][a-z0-9-]*$'
+                      default: cleaning-pay-recap
+                    payAsk:
+                      type: string
+                      description: '"Did you make the payment?", once a day while unpaid.'
+                      pattern: '^[a-z0-9][a-z0-9-]*$'
+                      default: cleaning-pay-ask
                 dryRun:
                   type: boolean
                   # TRUE unless the object says otherwise: creating a tab, telling the agent,
-                  # writing `_agent` and mailing the recap must be asked for. Governs the controller only — the
-                  # agent's write tool has its own switch on the agent host.
+                  # writing `_agent`, sending a recap and asking about payment must be asked
+                  # for. Governs the controller only — the agent's write tools have their own
+                  # switch on the agent host.
                   default: true
             status:
               type: object
@@ -110,6 +144,10 @@ spec:
                   items: {type: string}
                 lastAsked: {type: string, format: date-time}
                 recap: {type: string}
+                # Recapped months whose `paid` cell is empty: the pay question names these.
+                unpaid:
+                  type: array
+                  items: {type: string}
                 message: {type: string}
       additionalPrinterColumns:
         - {name: Phase, type: string, jsonPath: .status.phase}

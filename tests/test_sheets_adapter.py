@@ -285,10 +285,11 @@ def test_the_real_year_tab_is_one_request_with_no_locale_dependent_text(client, 
     strings = sorted({c["userEnteredValue"]["stringValue"] for c in cells
                       if "stringValue" in c.get("userEnteredValue", {})})
     assert strings == sorted(["date", "day", "hours", "note", "month", "total hours", "rate",
-                              "amount", "Total"])
+                              "amount", "paid", "Total"])
     assert sum("formulaValue" in c.get("userEnteredValue", {}) for c in cells) == 104 + 12 + 11 + 12 + 2
     dated = [c for c in cells if "numberFormat" in c.get("userEnteredFormat", {})]
-    assert len(dated) == 104 + 12
+    assert len(dated) == 104 + 12 + 12            # the days, the months, the empty `paid` cells
+    assert sum("userEnteredValue" not in c for c in dated) == 12
     assert {c["userEnteredFormat"]["numberFormat"]["pattern"] for c in dated} == {
         "mm/dd/yyyy", "mmmm yyyy"}
 
@@ -415,3 +416,12 @@ def test_the_module_imports_without_google_auth(monkeypatch):
     monkeypatch.setattr(package, "sheets", package.sheets)
     monkeypatch.delitem(sys.modules, "reconciler.adapters.sheets")
     importlib.import_module("reconciler.adapters.sheets")
+
+
+def test_an_empty_date_cell_is_a_format_and_no_value():
+    """`paid`: nothing in it, but already a date — what is written there later, raw, is shown
+    as one."""
+    data = sheets.cell_data(layout.EmptyDate())
+    assert data == {"userEnteredFormat": {"numberFormat": {"type": "DATE",
+                                                           "pattern": layout.DATE_PATTERN}}}
+    assert "userEnteredValue" not in data

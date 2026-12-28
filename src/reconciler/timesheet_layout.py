@@ -8,9 +8,9 @@ and the code that looks for it.
 
 One tab per year, two tables side by side, headers in row 1:
 
-    A           B     C       D        E   F              G             H      I
-    date        day   hours   note         month          total hours   rate   amount
-    01/04/2027  Mon   4                    January 2027   8             10     80
+    A           B     C       D        E   F              G             H      I        J
+    date        day   hours   note         month          total hours   rate   amount   paid
+    01/04/2027  Mon   4                    January 2027   8             10     80       02/03/2027
     01/05/2027  Tue   0       holiday      February 2027  12            10     120
     ...                                    Total          20                   200
 
@@ -18,11 +18,13 @@ One tab per year, two tables side by side, headers in row 1:
 
 - **The days** (A–D): one row per work-day date of the year. `date` is a real date, `day` a
   formula on it, `hours` and `note` start empty. Empty hours = not answered; `0` = did not come.
-- **The months** (F–I): twelve rows. `month` is a real date (the 1st) shown as month and year;
+- **The months** (F–J): twelve rows. `month` is a real date (the 1st) shown as month and year;
   `total hours` sums `hours` BY DATE over whole columns, so there are no ranges to maintain and
   a row added by hand is counted; `rate` is typed once in the first row and each later row
   defaults to the one above, so a raise changes later months and not earlier ones; `amount` is
-  `total hours × rate`.
+  `total hours × rate`. `paid` is the date the owner said the month was paid: empty when the
+  tab is created (and formatted as a date, so a date written there reads as one), filled by
+  the agent's payment tool or by hand. Empty = not paid. Nothing observes a bank.
 - **`Total`** under the twelve: the year's hours and the year's amount. Its `month` cell is
   TEXT, which is how a reader tells it from a month row.
 
@@ -43,12 +45,13 @@ SERIAL_EPOCH = date(1899, 12, 30)
 # Header text by role. The reader finds columns by these texts in row 1, never by position.
 DAY_HEADERS = {"date": "date", "hours": "hours", "note": "note"}
 MONTH_HEADERS = {"month": "month", "total_hours": "total hours", "rate": "rate",
-                 "amount": "amount"}
+                 "amount": "amount", "paid": "paid"}
 TOTAL_LABEL = "Total"
 
 # Column order as created. Index = column, "" = the gap between the two tables.
-COLUMNS = ["date", "day", "hours", "note", "", "month", "total hours", "rate", "amount"]
-DATE, DAY, HOURS, NOTE, _GAP, MONTH, TOTAL_HOURS, RATE, AMOUNT = range(len(COLUMNS))
+COLUMNS = ["date", "day", "hours", "note", "", "month", "total hours", "rate", "amount",
+           "paid"]
+DATE, DAY, HOURS, NOTE, _GAP, MONTH, TOTAL_HOURS, RATE, AMOUNT, PAID = range(len(COLUMNS))
 
 # How a `date` cell is displayed (owner, 2026-12-28: month first, locale United States). The
 # cell itself is a serial number, so this is display only and nothing reads it.
@@ -58,7 +61,7 @@ MONTH_PATTERN = "mmmm yyyy"
 AGENT_TAB = "_agent"
 AGENT_COLUMNS = ["key", "asked_at", "recap_sent_at"]
 
-_LETTERS = "ABCDEFGHI"
+_LETTERS = "ABCDEFGHIJ"
 _DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
 
@@ -75,6 +78,14 @@ class DateValue:
     whatever the spreadsheet's locale makes of typed text."""
 
     day: date
+    pattern: str = DATE_PATTERN
+
+
+@dataclass(frozen=True)
+class EmptyDate:
+    """An empty cell that is already formatted as a date, so a serial number written into it
+    later (raw) is displayed as one."""
+
     pattern: str = DATE_PATTERN
 
 
@@ -136,6 +147,7 @@ def year_tab(year: int, work_days, rate=None) -> list[list]:
         else:
             rows[row][RATE] = Formula(f"={_ref(RATE, row - 1)}")
         rows[row][AMOUNT] = Formula(f"={_ref(TOTAL_HOURS, row)}*{_ref(RATE, row)}")
+        rows[row][PAID] = EmptyDate()
 
     first, last = _ref(TOTAL_HOURS, 1), _ref(TOTAL_HOURS, 12)
     rows[13][MONTH] = TOTAL_LABEL

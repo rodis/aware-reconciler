@@ -44,7 +44,7 @@ import urllib.parse
 import urllib.request
 
 from reconciler.timesheet import MissingTab
-from reconciler.timesheet_layout import DateValue, Formula, serial
+from reconciler.timesheet_layout import DateValue, EmptyDate, Formula, serial
 
 logger = logging.getLogger("reconciler.adapters.sheets")
 
@@ -295,6 +295,8 @@ def cell_data(value, *, bold: bool = False) -> dict:
         data["userEnteredValue"] = {"formulaValue": value.text}
     elif isinstance(value, DateValue):
         data["userEnteredValue"] = {"numberValue": serial(value.day)}
+        data["userEnteredFormat"] = {"numberFormat": {"type": "DATE", "pattern": value.pattern}}
+    elif isinstance(value, EmptyDate):
         data["userEnteredFormat"] = {"numberFormat": {"type": "DATE", "pattern": value.pattern}}
     elif isinstance(value, bool):
         data["userEnteredValue"] = {"boolValue": value}

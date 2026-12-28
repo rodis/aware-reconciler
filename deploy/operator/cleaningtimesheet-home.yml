@@ -1,5 +1,7 @@
 # The cleaning hours: Mondays and most Tuesdays, asked about on Telegram by the agent, recorded
-# in the spreadsheet's tab for the year, recapped by mail on the 1st.
+# in the spreadsheet's tab for the year. When a month is complete its recap and the amount to
+# pay go to a second Telegram topic, followed by "did you make the payment?" once a day until
+# the month's `paid` cell has a value. No mail.
 #
 # READ TWICE, by two programs: the operator (as this object, from the cluster) and the
 # agent-tools service (as this FILE, mounted from a generated ConfigMap —
@@ -31,5 +33,11 @@ spec:
   askAfterHour: 18
   timezone: Europe/Zurich
   backfillDays: 14
-  agentRoute: cleaning-hours
+  # Nothing about pay is sent before this hour, local time.
+  payAfterHour: 9
+  # One route per message; the agent host decides which Telegram topic each lands in.
+  routes:
+    hours: cleaning-hours
+    recap: cleaning-pay-recap
+    payAsk: cleaning-pay-ask
   dryRun: true
