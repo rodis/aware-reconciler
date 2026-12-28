@@ -3,17 +3,24 @@
 The first adapter here that is not behind an n8n relay, and deliberately so: n8n is being
 removed, and a service account shared on ONE spreadsheet is a grant of exactly that file.
 
-**Three calls, and no more than the timesheet needs:** read a tab's values, write one cell,
-append one row. There is no batch write, no clear and no formatting call, so nothing reachable
+**Five calls, and no more than the timesheet needs:** read a tab's values, write one cell,
+write a few named cells in one request, append one row, and create a NEW tab with its cells.
+There is no clear, no delete and no call that reshapes a tab that exists, so nothing reachable
 from here can rewrite the owner's tab wholesale.
 
-**Writes are `RAW`.** `USER_ENTERED` would parse what is sent the way typing does, so a string
-starting `=` would become a live formula in someone's spreadsheet. `RAW` with a JSON number
-stores a number (it sums); `RAW` with a string stores that string.
+**Writes to an existing tab are `RAW`.** `USER_ENTERED` would parse what is sent the way typing
+does, so a string starting `=` would become a live formula in someone's spreadsheet. `RAW` with
+a JSON number stores a number (it sums); `RAW` with a string stores that string.
+
+**`create_tab` is the one place a formula is written**, and only for a cell handed to it as a
+`timesheet_layout.Formula` — a type built from constants in that module. A `str` handed to it
+is stored as a string whatever it starts with. It is ONE `spreadsheets.batchUpdate`: the sheet
+is added and every cell filled in the same request, which the API applies all-or-nothing, so a
+half-built tab cannot exist.
 
 **Reads are unformatted by default** — numbers as numbers, dates as serial numbers — so the
 sheet's locale and display format cannot change what is read. `formatted=True` returns what the
-owner sees, and is used only to quote the summary row.
+owner sees, and is used only to quote the month rows for the recap.
 
 **`google-auth` is imported lazily**, inside the one method that signs, for the reason
 `adapters/mysql.py` imports pymysql lazily: the suite must collect without it. It is here only
@@ -29,6 +36,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import random
 import re
 import time
 import urllib.error
@@ -36,6 +44,7 @@ import urllib.parse
 import urllib.request
 
 from reconciler.timesheet import MissingTab
+from reconciler.timesheet_layout import DateValue, Formula, serial
 
 logger = logging.getLogger("reconciler.adapters.sheets")
 
@@ -157,8 +166,14 @@ class GoogleSheets:
             raise RuntimeError(f"google sheets {what}: the answer is not JSON") from exc
 
     def _call(self, method: str, path: str, query: dict, what: str, body: dict | None = None):
-        url = (f"{API}/{urllib.parse.quote(self._id, safe='')}/values/"
-               f"{urllib.parse.quote(path, safe='')}?{urllib.parse.urlencode(query)}")
+        return self._request(method, "/values/" + urllib.parse.quote(path, safe=""), query,
+                             what, body)
+
+    def _request(self, method: str, suffix: str, query: dict, what: str,
+                 body: dict | None = None):
+        url = f"{API}/{urllib.parse.quote(self._id, safe='')}{suffix}"
+        if query:
+            url += "?" + urllib.parse.urlencode(query)
         headers = {"Authorization": f"Bearer {self._access_token()}"}
         data = None
         if body is not None:
@@ -208,6 +223,85 @@ class GoogleSheets:
                    f"append to tab {tab!r}",
                    {"majorDimension": "ROWS", "values": [list(values)]})
         logger.info("appended a row to %s", tab)
+
+
+    def write_cells(self, tab: str, cells: list[tuple[int, int, object]]) -> None:
+        """Write a few cells of one tab — `(row, col, value)` each — raw, in ONE request, so
+        they are all written or none is."""
+        if not cells:
+            raise ValueError("no cells to write")
+        targets = [a1(tab, row, col) for row, col, _ in cells]
+        answer = self._request(
+            "POST", "/values:batchUpdate", {}, f"write of {', '.join(targets)}",
+            {"valueInputOption": "RAW",
+             "data": [{"range": target, "majorDimension": "ROWS", "values": [[value]]}
+                      for target, (_, _, value) in zip(targets, cells, strict=True)]})
+        if answer.get("totalUpdatedCells") != len(cells):
+            raise RuntimeError(f"google sheets write of {', '.join(targets)}: expected "
+                               f"{len(cells)} updated cells, got "
+                               f"{answer.get('totalUpdatedCells')!r}")
+        logger.info("wrote %s", ", ".join(targets))
+
+    def create_tab(self, tab: str, rows: list[list], *, header_rows: int = 1) -> None:
+        """Add a NEW tab and fill it, in one all-or-nothing request. Fails if the name exists.
+
+        The first `header_rows` rows are frozen and bold. Never called for a tab that exists:
+        there is no request here that could restructure one.
+        """
+        # The id is ours to choose, which is what lets the cells go in the same request as the
+        # sheet. A collision with an existing sheet fails the whole request; the next pass
+        # draws another.
+        sheet_id = random.SystemRandom().randrange(1, 2**31 - 1)
+        requests = [
+            {"addSheet": {"properties": {
+                "sheetId": sheet_id, "title": tab,
+                "gridProperties": {"frozenRowCount": header_rows}}}},
+            {"updateCells": {
+                "start": {"sheetId": sheet_id, "rowIndex": 0, "columnIndex": 0},
+                "rows": [{"values": [cell_data(value, bold=index < header_rows)
+                                     for value in row]}
+                         for index, row in enumerate(rows)],
+                "fields": "userEnteredValue,userEnteredFormat.numberFormat,"
+                          "userEnteredFormat.textFormat.bold"}},
+        ]
+        try:
+            answer = self._request("POST", ":batchUpdate", {}, f"creation of tab {tab!r}",
+                                   {"requests": requests})
+        except SheetsHttpError as exc:
+            if exc.code == 400 and "already exists" in exc.detail:
+                raise RuntimeError(f"google sheets creation of tab {tab!r}: a tab of that "
+                                   "name already exists; it was not touched") from exc
+            raise
+        added = ((answer.get("replies") or [{}])[0].get("addSheet") or {}).get("properties", {})
+        if added.get("title") != tab:
+            raise RuntimeError(f"google sheets creation of tab {tab!r}: the answer does not "
+                               "confirm the tab")
+        logger.info("created tab %s (%d rows)", tab, len(rows))
+
+
+def cell_data(value, *, bold: bool = False) -> dict:
+    """One cell of an `updateCells` request. A formula ONLY from a `Formula`; a `str` is a
+    string, never parsed."""
+    data: dict = {}
+    if isinstance(value, Formula):
+        if not value.text.startswith("="):
+            raise ValueError("a Formula must start with =")
+        data["userEnteredValue"] = {"formulaValue": value.text}
+    elif isinstance(value, DateValue):
+        data["userEnteredValue"] = {"numberValue": serial(value.day)}
+        data["userEnteredFormat"] = {"numberFormat": {"type": "DATE", "pattern": value.pattern}}
+    elif isinstance(value, bool):
+        data["userEnteredValue"] = {"boolValue": value}
+    elif isinstance(value, (int, float)):
+        data["userEnteredValue"] = {"numberValue": value}
+    elif isinstance(value, str):
+        if value:
+            data["userEnteredValue"] = {"stringValue": value}
+    elif value is not None:
+        raise TypeError(f"cannot write a {type(value).__name__} to a cell")
+    if bold:
+        data.setdefault("userEnteredFormat", {})["textFormat"] = {"bold": True}
+    return data
 
 
 class SheetsHttpError(RuntimeError):

@@ -18,6 +18,7 @@ from reconciler.agent_tools import cleaning_timesheet, registry
 from reconciler.agent_tools.cleaning_timesheet import GET_TOOL, RECORD_TOOL, Timesheet
 from reconciler.agent_tools.registry import Refusal, Unavailable
 from reconciler.agent_tools.server import serve
+from reconciler import timesheet_layout as layout
 from timesheet_fakes import FakeSheet, d, serial, spec, year_tab, zurich
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -25,8 +26,8 @@ DEC = {"2026-12-14": 3, "2026-12-15": 0, "2026-12-21": "", "2026-12-22": ""}
 NOW = zurich(2026, 12, 27, 19)
 
 
-def tools(hours=DEC, now=NOW, **tabs):
-    sheet = FakeSheet({"2026": year_tab(hours), **tabs})
+def tools(hours=DEC, now=NOW, notes=None, **tabs):
+    sheet = FakeSheet({"2026": year_tab(hours, notes=notes), **tabs})
     return Timesheet(spec(), sheet, clock=lambda: now), sheet
 
 
@@ -40,7 +41,16 @@ def test_get_reports_the_window_the_outstanding_days_and_what_is_recorded():
     assert view["outstanding"] == ["2026-12-21", "2026-12-22"]
     assert view["recorded"] == {"2026-12-14": 3, "2026-12-15": 0}
     assert view["missing_rows"] == [] and view["timezone"] == "Europe/Zurich"
-    assert sheet.written == [] and sheet.appended == []
+    assert view["notes"] == {}
+    assert sheet.untouched
+
+
+def test_get_returns_the_notes_beside_the_recorded_values():
+    server, sheet = tools(notes={"2026-12-15": "holiday", "2026-12-21": "to confirm"})
+    view = server.get()
+    assert view["recorded"] == {"2026-12-14": 3, "2026-12-15": 0}
+    assert view["notes"] == {"2026-12-15": "holiday", "2026-12-21": "to confirm"}
+    assert sheet.untouched
 
 
 def test_get_needs_no_agent_tab_and_reads_the_sheet_every_call():
@@ -63,16 +73,16 @@ def test_the_tool_and_the_controller_agree_on_what_is_expected():
 def test_record_writes_a_number_into_exactly_one_cell():
     server, sheet = tools()
     assert server.record("2026-12-22", 3.5) == {"recorded": {"date": "2026-12-22", "hours": 3.5}}
-    # Row 5 (0-based) is 2026-12-22 in `year_tab`; column 3 is "Ore". One write, no append.
-    assert sheet.written == [("2026", 5, 3, 3.5)]
-    assert sheet.appended == []
+    # Row 4 (0-based) is 2026-12-22 in `year_tab`; `hours` is column C. One write, no append.
+    assert sheet.written == [("2026", 4, layout.HOURS, 3.5)]
+    assert sheet.appended == [] and sheet.written_together == [] and sheet.created == []
     assert isinstance(sheet.written[0][3], float)
 
 
 def test_zero_is_recorded_as_a_number_not_skipped():
     server, sheet = tools()
     server.record("2026-12-21", 0)
-    assert sheet.written == [("2026", 4, 3, 0)]
+    assert sheet.written == [("2026", 3, 2, 0)]
     assert sheet.written[0][3] == 0 and isinstance(sheet.written[0][3], int)
 
 
@@ -83,10 +93,79 @@ def test_whole_hours_are_written_as_integers():
 
 
 def test_the_hours_column_is_found_by_header_when_writing_too():
-    grid = [["Ore", "Data"], ["", serial(d("2026-12-21"))], ["", serial(d("2026-12-22"))]]
+    grid = [["note", "hours", "date"], ["", "", serial(d("2026-12-21"))],
+            ["", "", serial(d("2026-12-22"))]]
     sheet = FakeSheet({"2026": grid})
-    Timesheet(spec(), sheet, clock=lambda: NOW).record("2026-12-22", 2)
-    assert sheet.written == [("2026", 2, 0, 2)]
+    Timesheet(spec(), sheet, clock=lambda: NOW).record("2026-12-22", 2, "late")
+    assert sheet.written_together == [("2026", [(2, 1, 2), (2, 0, "late")])]
+
+
+# --- record: the note -----------------------------------------------------------------------
+
+def test_a_note_is_written_with_the_hours_in_one_request():
+    server, sheet = tools()
+    assert server.record("2026-12-22", 0, "holiday") == {
+        "recorded": {"date": "2026-12-22", "hours": 0, "note": "holiday"}}
+    # ONE call carrying both cells of the same row — never two writes that could half-land.
+    assert sheet.written_together == [("2026", [(4, layout.HOURS, 0), (4, layout.NOTE, "holiday")])]
+    assert sheet.written == [] and sheet.appended == []
+
+
+@pytest.mark.parametrize("note", [None, "", "   "])
+def test_no_note_means_the_one_cell_write_as_before(note):
+    server, sheet = tools()
+    assert server.record("2026-12-22", 3, note) == {"recorded": {"date": "2026-12-22",
+                                                                 "hours": 3}}
+    assert sheet.written == [("2026", 4, layout.HOURS, 3)] and sheet.written_together == []
+
+
+@pytest.mark.parametrize("note", ["=HYPERLINK(\"http://x\")", "+41 79 000 00 00", "-2h", "@home"])
+def test_a_note_that_looks_like_a_formula_is_written_as_the_text_it_is(note):
+    """The tool hands the port the string unchanged and the port writes it RAW (see
+    `test_sheets_adapter`): nothing is stripped, escaped or evaluated."""
+    server, sheet = tools()
+    server.record("2026-12-22", 3, note)
+    ((_, cells),) = sheet.written_together
+    assert cells[1] == (4, layout.NOTE, note) and isinstance(cells[1][2], str)
+
+
+def test_a_note_is_trimmed_and_may_be_exactly_eighty_characters():
+    server, sheet = tools()
+    server.record("2026-12-22", 3, "  " + "n" * 80 + " ")
+    assert sheet.written_together[0][1][1][2] == "n" * 80
+
+
+@pytest.mark.parametrize("note, said", [
+    ("n" * 81, "at most 80 characters, got 81"),
+    ("first\nsecond", "one line"),
+    ("first\r\nsecond", "one line"),
+    ("first\u2028second", "one line"),
+    ("trailing\n", "one line"),
+    (42, "note must be text"),
+    (["holiday"], "note must be text"),
+])
+def test_a_note_too_long_or_with_a_line_break_refuses_the_whole_call(note, said):
+    server, sheet = tools()
+    with pytest.raises(Refusal, match=said):
+        server.record("2026-12-22", 3, note)
+    assert sheet.untouched                                 # not even the hours
+
+
+def test_a_note_cell_that_already_has_something_is_left_and_the_answer_says_so():
+    server, sheet = tools(notes={"2026-12-22": "Easter"})
+    answer = server.record("2026-12-22", 0, "holiday")
+    # The hours rules decided the write: the hours go in, alone.
+    assert sheet.written == [("2026", 4, layout.HOURS, 0)] and sheet.written_together == []
+    assert answer["recorded"] == {"date": "2026-12-22", "hours": 0}
+    assert "already has 'Easter'" in answer["note_not_written"]
+
+
+def test_a_note_never_rescues_a_refused_record():
+    server, sheet = tools()
+    for date_, hours in (("2026-12-15", 2), ("2026-12-23", 2), ("2026-12-22", 30)):
+        with pytest.raises(Refusal):
+            server.record(date_, hours, "a note")
+    assert sheet.untouched
 
 
 # --- record: the refusals -------------------------------------------------------------------
@@ -120,7 +199,7 @@ def test_a_date_with_no_row_is_refused_and_no_row_is_ever_appended():
     refused(server, sheet, "2026-12-22", 3, "no row for 2026-12-22")
 
 
-@pytest.mark.parametrize("existing", [3, 0, 0.0, "malata"])
+@pytest.mark.parametrize("existing", [3, 0, 0.0, "sick"])
 def test_a_cell_that_already_has_a_value_is_never_overwritten(existing):
     server, sheet = tools({**DEC, "2026-12-22": existing})
     with pytest.raises(Refusal, match="already has a value") as caught:
@@ -147,10 +226,23 @@ def test_a_missing_tab_or_header_is_an_error_not_a_write():
     server = Timesheet(spec(), FakeSheet({}), clock=lambda: NOW)
     with pytest.raises(timesheet.MissingTab):
         server.record("2026-12-22", 3)
-    sheet = FakeSheet({"2026": [["Data", "Hours"], [serial(d("2026-12-22")), ""]]})
-    with pytest.raises(timesheet.SheetError, match="'Ore' not found"):
+    sheet = FakeSheet({"2026": [["date", "ore", "note"], [serial(d("2026-12-22")), "", ""]]})
+    with pytest.raises(timesheet.SheetError, match="'hours' not found"):
         Timesheet(spec(), sheet, clock=lambda: NOW).record("2026-12-22", 3)
-    assert sheet.written == []
+    assert sheet.untouched
+
+
+def test_the_tool_never_creates_a_tab_and_nothing_before_start_date_is_recordable():
+    """Creating a tab is the controller's. Before the tab exists the tool fails, loudly."""
+    late = Timesheet(spec(startDate="2027-01-01"), FakeSheet({}), clock=lambda: NOW)
+    assert late.get()["expected"] == []
+    with pytest.raises(Refusal, match="not an expected work day"):
+        late.record("2026-12-22", 3)
+    sheet = FakeSheet({})
+    first = Timesheet(spec(startDate="2027-01-01"), sheet, clock=lambda: zurich(2027, 1, 5, 19))
+    with pytest.raises(timesheet.MissingTab, match="'2027'"):
+        first.record("2027-01-05", 3)
+    assert sheet.untouched
 
 
 # --- the schema -----------------------------------------------------------------------------
@@ -165,6 +257,17 @@ def test_the_schema_pins_both_fields_rather_than_describing_them():
     hours = schema["properties"]["hours"]
     assert (hours["type"], hours["minimum"], hours["maximum"]) == ("number", 0, 24)
     assert GET_TOOL["inputSchema"]["properties"] == {}
+
+
+def test_the_schema_pins_the_note_too_and_it_is_optional():
+    schema = RECORD_TOOL["inputSchema"]
+    note = schema["properties"]["note"]
+    assert (note["type"], note["maxLength"]) == ("string", 80)
+    pattern = re.compile(note["pattern"])
+    assert pattern.match("holiday") and pattern.match("")
+    assert not pattern.match("two\nlines") and not pattern.match("two\rlines")
+    assert "note" not in schema["required"]
+    assert set(schema["properties"]) == {"date", "hours", "note"}
 
 
 def test_the_tool_names_are_pinned():
@@ -213,7 +316,7 @@ def test_serve_handles_initialize_list_and_both_tools():
     assert "isError" not in replies[3]["result"]
     assert json.loads(replies[3]["result"]["content"][0]["text"]) == {
         "recorded": {"date": "2026-12-22", "hours": 3.5}}
-    assert sheet.written == [("2026", 5, 3, 3.5)]
+    assert sheet.written == [("2026", 4, 2, 3.5)]
 
 
 @pytest.mark.parametrize("arguments, said", [
@@ -223,6 +326,8 @@ def test_serve_handles_initialize_list_and_both_tools():
     ({"date": "2026-12-22"}, "hours is required"),
     ({"hours": 3}, "date is required"),
     ({"date": "2026-12-22", "hours": 3, "overwrite": True}, "unknown argument"),
+    ({"date": "2026-12-22", "hours": 3, "note": "x" * 81}, "at most 80 characters"),
+    ({"date": "2026-12-22", "hours": 3, "note": "a\nb"}, "one line"),
 ])
 def test_every_refusal_reaches_the_agent_as_an_error(arguments, said):
     server, sheet = tools()
@@ -230,6 +335,15 @@ def test_every_refusal_reaches_the_agent_as_an_error(arguments, said):
     assert reply["result"]["isError"] is True
     assert said in reply["result"]["content"][0]["text"]
     assert sheet.written == []
+
+
+def test_a_note_goes_through_the_protocol_and_comes_back_in_the_answer():
+    server, sheet = tools()
+    (reply,) = drive(server, call("record_cleaning_hours",
+                                  {"date": "2026-12-22", "hours": 0, "note": "holiday"}))
+    assert json.loads(reply["result"]["content"][0]["text"]) == {
+        "recorded": {"date": "2026-12-22", "hours": 0, "note": "holiday"}}
+    assert sheet.written_together == [("2026", [(4, 2, 0), (4, 3, "holiday")])]
 
 
 def test_a_failed_write_is_an_error_result_and_the_session_survives():
@@ -331,12 +445,13 @@ def _names(path):
     return imported, used
 
 
-def test_the_writer_can_only_write_one_cell():
-    """Structural: the only write method this module reaches is `write_cell`. It never appends
-    (a row is never added) and never touches the reconciler's store."""
+def test_the_writer_can_only_write_the_hours_cell_and_its_note():
+    """Structural: the only write methods this module reaches are `write_cell` and
+    `write_cells`. It never appends (a row is never added), never creates a tab, and never
+    touches the reconciler's store."""
     imported, used = _names(ROOT / "src/reconciler/agent_tools/cleaning_timesheet.py")
-    assert "write_cell" in used
-    for forbidden in ("append_row", "carry_out", "record_agent", "MysqlWriter", "MysqlMilestones",
+    assert "write_cell" in used and "write_cells" in used
+    for forbidden in ("append_row", "create_tab", "create_tabs", "Formula", "carry_out", "record_agent", "MysqlWriter", "MysqlMilestones",
                       "notify", "send"):
         assert forbidden not in used, f"{forbidden} is reachable from the timesheet tool"
     assert not any("mcp_server" in name or "mysql" in name for name in imported)

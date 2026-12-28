@@ -8,14 +8,22 @@ replaces the signing step, which is the CI contract the lazy import exists for.
 import base64
 import io
 import json
+import pathlib
+import re
 import urllib.error
 import urllib.parse
 
 import pytest
 
+from datetime import date
+
 from reconciler import timesheet
+from reconciler import timesheet_layout as layout
 from reconciler.adapters import sheets
 from reconciler.adapters.sheets import GoogleSheets, a1, column_letter
+from reconciler.timesheet_layout import DateValue, Formula
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 ACCOUNT = {"client_email": "timesheet@example.iam.gserviceaccount.com",
            "private_key": "-----BEGIN PRIVATE KEY-----\nnot-a-key\n-----END PRIVATE KEY-----\n",
@@ -185,10 +193,137 @@ def test_an_append_is_one_raw_row(client, monkeypatch):
         ["2026-12-22", "2026-12-27T18:05:00+01:00", ""]]
 
 
-def test_the_port_has_no_way_to_clear_or_batch_write():
-    """The reach of the credential, as code: read, one cell, one appended row."""
+def test_two_cells_are_written_raw_in_one_request(client, monkeypatch):
+    """Hours and note: one request, so both land or neither does — and RAW, so a note that
+    starts with `=` is stored as the text it is."""
+    fake = wire(monkeypatch, {"totalUpdatedCells": 2})
+    client.write_cells("2027", [(1, 2, 3.5), (1, 3, "=HYPERLINK(\"x\")")])
+
+    (request,) = fake.api
+    assert request.get_method() == "POST"
+    assert urllib.parse.urlsplit(request.full_url).path.endswith(
+        "/spreadsheets/SHEET-ID/values:batchUpdate")
+    body = json.loads(request.data)
+    assert body["valueInputOption"] == "RAW"
+    assert body["data"] == [
+        {"range": "'2027'!C2", "majorDimension": "ROWS", "values": [[3.5]]},
+        {"range": "'2027'!D2", "majorDimension": "ROWS", "values": [["=HYPERLINK(\"x\")"]]}]
+
+
+def test_a_two_cell_write_that_did_not_update_both_raises(client, monkeypatch):
+    wire(monkeypatch, {"totalUpdatedCells": 1})
+    with pytest.raises(RuntimeError, match="expected 2 updated cells, got 1"):
+        client.write_cells("2027", [(1, 2, 3), (1, 3, "x")])
+    with pytest.raises(ValueError):
+        client.write_cells("2027", [])
+
+
+# --- creating a tab -------------------------------------------------------------------------
+
+ROWS = [["date", "hours", None],
+        [DateValue(date(2027, 1, 4)), None, Formula("=SUM(B2:B3)")],
+        [DateValue(date(2027, 1, 1), "mmmm yyyy"), 20, "=NOT A FORMULA"]]
+
+
+def created(sheet_id):
+    return {"replies": [{"addSheet": {"properties": {"sheetId": sheet_id, "title": "2027"}}}, {}]}
+
+
+def test_a_tab_is_created_and_filled_in_a_single_request(client, monkeypatch):
+    fake = wire(monkeypatch, created(7))
+    client.create_tab("2027", ROWS)
+
+    (request,) = fake.api                         # ONE call: the tab is whole or it is not there
+    assert request.get_method() == "POST"
+    assert urllib.parse.urlsplit(request.full_url).path.endswith("/spreadsheets/SHEET-ID:batchUpdate")
+    assert urllib.parse.urlsplit(request.full_url).query == ""
+    add, fill = json.loads(request.data)["requests"]
+    assert set(add) == {"addSheet"} and set(fill) == {"updateCells"}
+    properties = add["addSheet"]["properties"]
+    assert properties["title"] == "2027" and properties["gridProperties"] == {"frozenRowCount": 1}
+    # The cells go to the sheet this same request adds: the id is chosen here, not returned.
+    sheet_id = properties["sheetId"]
+    assert isinstance(sheet_id, int) and 0 < sheet_id < 2**31
+    assert fill["updateCells"]["start"] == {"sheetId": sheet_id, "rowIndex": 0, "columnIndex": 0}
+    assert len(fill["updateCells"]["rows"]) == 3
+
+
+def test_dates_go_as_serial_numbers_with_an_explicit_format_and_only_formulas_as_formulas(
+        client, monkeypatch):
+    fake = wire(monkeypatch, created(7))
+    client.create_tab("2027", ROWS)
+    rows = [row["values"] for row in
+            json.loads(fake.api[0].data)["requests"][1]["updateCells"]["rows"]]
+
+    bold = {"textFormat": {"bold": True}}
+    assert rows[0] == [{"userEnteredValue": {"stringValue": "date"}, "userEnteredFormat": bold},
+                       {"userEnteredValue": {"stringValue": "hours"}, "userEnteredFormat": bold},
+                       {"userEnteredFormat": bold}]
+    # A date is a NUMBER plus a date format — never text for the locale to interpret.
+    assert rows[1][0] == {"userEnteredValue": {"numberValue": 46391},
+                          "userEnteredFormat": {"numberFormat": {"type": "DATE",
+                                                                 "pattern": "mm/dd/yyyy"}}}
+    assert rows[1][1] == {}                                             # an empty cell
+    assert rows[1][2] == {"userEnteredValue": {"formulaValue": "=SUM(B2:B3)"}}
+    assert rows[2][0]["userEnteredFormat"]["numberFormat"] == {"type": "DATE",
+                                                               "pattern": "mmmm yyyy"}
+    assert rows[2][1] == {"userEnteredValue": {"numberValue": 20}}
+    # A plain string that looks like a formula is a STRING: only a `Formula` is one.
+    assert rows[2][2] == {"userEnteredValue": {"stringValue": "=NOT A FORMULA"}}
+    assert "userEnteredValue,userEnteredFormat.numberFormat" in (
+        json.loads(fake.api[0].data)["requests"][1]["updateCells"]["fields"])
+
+
+def test_the_real_year_tab_is_one_request_with_no_locale_dependent_text(client, monkeypatch):
+    fake = wire(monkeypatch, created(7))
+    client.create_tab("2027", layout.year_tab(2027, frozenset({0, 1})))
+    (request,) = fake.api
+    cells = [cell for row in json.loads(request.data)["requests"][1]["updateCells"]["rows"]
+             for cell in row["values"]]
+    strings = sorted({c["userEnteredValue"]["stringValue"] for c in cells
+                      if "stringValue" in c.get("userEnteredValue", {})})
+    assert strings == sorted(["date", "day", "hours", "note", "month", "total hours", "rate",
+                              "amount", "Total"])
+    assert sum("formulaValue" in c.get("userEnteredValue", {}) for c in cells) == 104 + 12 + 11 + 12 + 2
+    dated = [c for c in cells if "numberFormat" in c.get("userEnteredFormat", {})]
+    assert len(dated) == 104 + 12
+    assert {c["userEnteredFormat"]["numberFormat"]["pattern"] for c in dated} == {
+        "mm/dd/yyyy", "mmmm yyyy"}
+
+
+def test_a_refused_creation_raises_and_a_name_that_exists_says_so(client, monkeypatch):
+    wire(monkeypatch, http_error(400, {"error": {
+        "message": "Invalid requests[0].addSheet: A sheet with the name \"2027\" already exists."}}))
+    with pytest.raises(RuntimeError, match="already exists; it was not touched"):
+        client.create_tab("2027", ROWS)
+    wire(monkeypatch, http_error(403, {"error": {"message": "no permission"}}))
+    with pytest.raises(RuntimeError, match="HTTP 403"):
+        client.create_tab("2027", ROWS)
+    wire(monkeypatch, {"replies": []})
+    with pytest.raises(RuntimeError, match="does not confirm the tab"):
+        client.create_tab("2027", ROWS)
+
+
+def test_a_value_that_is_not_a_cell_is_refused():
+    with pytest.raises(TypeError):
+        sheets.cell_data(["a", "list"])
+    with pytest.raises(ValueError):
+        sheets.cell_data(Formula("SUM(A1)"))
+    assert sheets.cell_data(True) == {"userEnteredValue": {"boolValue": True}}
+
+
+def test_the_port_cannot_clear_delete_or_reshape_a_tab_that_exists():
+    """The reach of the credential, as code: read; one cell; a few named cells; one appended
+    row; and a NEW tab. Nothing that clears, deletes, sorts or resizes."""
     public = {n for n in vars(GoogleSheets) if not n.startswith("_")}
-    assert public == {"from_env", "values", "write_cell", "append_row"}
+    assert public == {"from_env", "values", "write_cell", "write_cells", "append_row",
+                      "create_tab"}
+    source = (ROOT / "src/reconciler/adapters/sheets.py").read_text()
+    requests = set(re.findall(r'\{"(\w+)": \{', source)) & {
+        "addSheet", "updateCells", "deleteSheet", "deleteDimension", "updateSheetProperties",
+        "repeatCell", "sortRange", "insertDimension", "clear"}
+    assert requests == {"addSheet", "updateCells"}
+    assert ":clear" not in source and "USER_ENTERED\"" not in source.split('"""', 2)[2]
 
 
 # --- the token ------------------------------------------------------------------------------

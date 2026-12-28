@@ -15,7 +15,8 @@ from reconciler import app, timesheet
 from reconciler.adapters.mail import ConsoleMailer
 from reconciler.app import ConfigurationError, RunOptions
 from reconciler.controllers import cleaning_timesheet
-from timesheet_fakes import SPEC, FakeAgent, FakeMailer, FakeSheet, agent_tab, year_tab, zurich
+from reconciler import timesheet_layout as layout
+from timesheet_fakes import SPEC, FakeAgent, FakeMailer, FakeSheet, agent_tab, d, year_tab, zurich
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CRD = yaml.safe_load((ROOT / "deploy/crds/cleaningtimesheet.yml").read_text())
@@ -25,13 +26,21 @@ OBJECT = yaml.safe_load((ROOT / "deploy/operator/cleaningtimesheet-home.yml").re
 NOV = {"2026-11-02": 3, "2026-11-03": 3, "2026-11-09": 3, "2026-11-10": 0, "2026-11-16": 3,
        "2026-11-17": 3, "2026-11-23": 3, "2026-11-24": 3, "2026-11-30": 4}
 DEC = {"2026-12-14": 3, "2026-12-15": 3.5, "2026-12-21": "", "2026-12-22": ""}
-SUMMARY = [["Novembre", 25, 625]]
+MONTHS = {11: (25, 25, 625)}
 EVENING = zurich(2026, 12, 27, 19)
+# The real object's start, for the passes around the first January.
+SPEC_2027 = {**SPEC, "startDate": "2027-01-01"}
+FIRST_TUESDAY = zurich(2027, 1, 5, 19)
 
 
-def sheet(hours=None, agent=None):
-    return FakeSheet({"2026": year_tab({**NOV, **DEC} if hours is None else hours, SUMMARY),
+def sheet(hours=None, agent=None, months=MONTHS):
+    return FakeSheet({"2026": year_tab({**NOV, **DEC} if hours is None else hours, months),
                       "_agent": agent_tab(agent)})
+
+
+def run(spec, book, *, dry_run, now):
+    return app.cleaning_timesheet(spec, name="home", options=RunOptions(dry_run=dry_run),
+                                  now=now, sheet=book)
 
 
 @pytest.fixture
@@ -54,7 +63,7 @@ def test_a_dry_run_reads_and_performs_nothing(ports):
     assert plan.ask and plan.recap.state == timesheet.RECAP_DUE
     # ... and did none of it: no ask, no `_agent` write, no recap.
     assert agent.calls == [] and mailer.sent == []
-    assert book.written == [] and book.appended == []
+    assert book.untouched
     assert not plan.asked and not plan.recap_sent
 
 
@@ -128,6 +137,126 @@ def test_writes_on_without_an_agent_or_a_mail_transport_fails_before_anything_is
         app.cleaning_timesheet(SPEC, name="home", options=RunOptions(dry_run=False),
                                now=EVENING, sheet=book)
     assert agent.calls == [] and book.appended == []
+
+
+# --- creating the tabs ----------------------------------------------------------------------
+
+def test_a_dry_run_creates_nothing_and_says_what_it_would(ports):
+    agent, mailer = ports
+    book = FakeSheet({})
+    plan = run(SPEC_2027, book, dry_run=True, now=FIRST_TUESDAY)
+    assert plan.create == {"2027": 2027, "_agent": None} and plan.created == []
+    assert book.untouched and agent.calls == [] and mailer.sent == []
+
+    status = cleaning_timesheet._status(plan, dry_run=True)
+    assert status["phase"] == "Outstanding"
+    assert status["outstanding"] == ["2027-01-04", "2027-01-05"]
+    assert "would create tab '2027', '_agent'" in status["message"]
+    assert "would ask" in status["message"]
+    assert status["message"].endswith("(dry run, nothing written)")
+
+
+def test_with_writes_on_missing_tabs_are_created_before_reading_then_the_pass_goes_on(ports):
+    agent, mailer = ports
+    book = FakeSheet({})
+    plan = run(SPEC_2027, book, dry_run=False, now=FIRST_TUESDAY)
+
+    # One creating call per tab, each the whole tab.
+    assert [tab for tab, _ in book.created] == ["2027", "_agent"]
+    assert book.created[0][1] == layout.year_tab(2027, frozenset({0, 1}))
+    assert plan.created == ["2027", "_agent"] and plan.create == {}
+    # Then the same pass asks, against the tab that now exists, and records it in `_agent`.
+    assert agent.calls[0][1]["dates"] == "2027-01-04, 2027-01-05"
+    assert [row[0] for _, row in book.appended] == ["2027-01-04", "2027-01-05"]
+    # After creation the controller never writes the year tab again.
+    assert book.written == [] and book.written_together == []
+    assert mailer.sent == [] and plan.recap is None
+
+    status = cleaning_timesheet._status(plan, dry_run=False)
+    assert status["message"].startswith("created tab '2027', '_agent'; 2 of 2 outstanding; asked")
+
+
+def test_the_next_pass_creates_nothing_more(ports):
+    book = FakeSheet({})
+    run(SPEC_2027, book, dry_run=False, now=FIRST_TUESDAY)
+    again = run(SPEC_2027, book, dry_run=False, now=zurich(2027, 1, 5, 19, 10))
+    assert len(book.created) == 2 and again.created == []
+    assert "created" not in cleaning_timesheet._status(again, dry_run=False)["message"]
+
+
+def test_a_tab_that_exists_is_never_recreated_or_repaired_even_when_broken(ports):
+    agent, _ = ports
+    broken = [["Data", "Ore"], ["04/01/2027", 3]]
+    book = FakeSheet({"2027": [row[:] for row in broken], "_agent": agent_tab()})
+    with pytest.raises(timesheet.SheetError, match="not found in row 1 of tab '2027'") as caught:
+        run(SPEC_2027, book, dry_run=False, now=FIRST_TUESDAY)
+    assert book.untouched and book.tabs["2027"] == broken and agent.calls == []
+    assert cleaning_timesheet._failed(caught.value)["phase"] == "Failed"
+
+
+def test_a_created_tab_that_reads_back_wrong_fails_the_pass_before_any_ask(ports):
+    agent, _ = ports
+    book = FakeSheet({}, read_back=lambda rows: [["" for _ in row] for row in rows])
+    with pytest.raises(timesheet.SheetError, match="does not read back as written"):
+        run(SPEC_2027, book, dry_run=False, now=FIRST_TUESDAY)
+    assert agent.calls == [] and book.appended == []
+
+
+def test_configuration_is_checked_before_a_tab_is_created(monkeypatch):
+    monkeypatch.setattr(app, "agent_for", lambda options: None)
+    book = FakeSheet({})
+    with pytest.raises(ConfigurationError, match="AGENT_WEBHOOK_URL"):
+        run(SPEC_2027, book, dry_run=False, now=FIRST_TUESDAY)
+    assert book.created == []
+
+
+def test_before_start_date_a_pass_does_nothing_at_all_even_with_writes_on(ports):
+    agent, mailer = ports
+    book = FakeSheet({})
+    plan = run(SPEC_2027, book, dry_run=False, now=zurich(2026, 12, 29, 19))
+    assert book.untouched and book.reads == [] and agent.calls == [] and mailer.sent == []
+    status = cleaning_timesheet._status(plan, dry_run=False)
+    assert status["phase"] == "InSync" and status["expected"] == 0
+    assert "nothing is expected before startDate" in status["message"]
+
+
+def test_new_years_day_creates_the_new_tab_and_carries_the_rate(ports):
+    spec_2026 = SPEC                                          # started a year ago
+    months = {m: (0, 21, 0) for m in range(1, 13)}
+    dec = {"2026-12-21": 3, "2026-12-22": 3, "2026-12-28": 3, "2026-12-29": ""}
+    book = FakeSheet({"2026": year_tab(dec, months), "_agent": agent_tab()})
+    plan = run(spec_2026, book, dry_run=False, now=zurich(2027, 1, 1, 9))
+    ((tab, rows),) = book.created
+    assert tab == "2027" and rows[1][layout.RATE] == 21
+    assert plan.created == ["2027"]
+    # December's recap waits on the 29th, which is still being chased.
+    assert plan.recap.waiting_on == [d("2026-12-29")]
+
+
+# --- the rate -------------------------------------------------------------------------------
+
+def test_an_empty_rate_fails_the_pass_after_the_ask_and_mails_nothing(ports):
+    agent, mailer = ports
+    book = sheet(months={11: (25, "", 0)})
+    with pytest.raises(timesheet.RateMissing) as caught:
+        run(SPEC, book, dry_run=False, now=EVENING)
+    assert mailer.sent == []
+    # The ask went out and was recorded: an empty rate does not stop the daily question.
+    assert len(agent.calls) == 1
+    assert [row[0] for _, row in book.appended] == ["2026-12-21", "2026-12-22"]
+
+    status = cleaning_timesheet._failed(caught.value)
+    assert status["phase"] == "Failed"
+    assert "asked about 2026-12-21, 2026-12-22" in status["message"]
+    assert "the 2026-11 recap was not sent" in status["message"]
+    assert "the rate for 2026-11 is empty" in status["message"]
+
+
+def test_an_empty_rate_fails_a_dry_run_too_and_touches_nothing(ports):
+    book = sheet(months={11: (25, "", 0)})
+    with pytest.raises(timesheet.RateMissing, match="the rate for 2026-11 is empty"):
+        run(SPEC, book, dry_run=True, now=EVENING)
+    assert book.untouched and ports[0].calls == []
 
 
 # --- the guard that matters most ------------------------------------------------------------
@@ -218,11 +347,18 @@ def test_a_waiting_recap_names_the_days_it_waits_for():
 
 def test_a_failure_is_a_status_with_a_timestamp_naming_what_is_missing():
     try:
-        status_of(FakeSheet({"_agent": agent_tab()}), dry_run=True)
+        status_of(FakeSheet({"2026": [["date", "day", "hours"]], "_agent": agent_tab()}),
+                  dry_run=True)
     except timesheet.SheetError as exc:
         status = cleaning_timesheet._failed(exc)
     assert status["phase"] == "Failed" and status["lastPass"]
-    assert status["message"] == "tab '2026' not found in the spreadsheet"
+    assert status["message"] == "header 'note' not found in row 1 of tab '2026'"
+
+
+def test_a_recap_that_cannot_be_read_says_why_in_the_status():
+    plan = run(SPEC_2027, FakeSheet({}), dry_run=True, now=zurich(2027, 2, 2, 19))
+    status = cleaning_timesheet._status(plan, dry_run=True)
+    assert status["recap"] == "2027-01 not sent: tab '2027' does not exist yet"
 
 
 def test_every_phase_and_status_key_exists_in_the_crd(ports):
@@ -258,8 +394,8 @@ def test_the_crd_and_the_rule_agree_on_the_defaults():
     """The tool reads the object as a FILE, where no API server has applied the CRD's defaults —
     so the rule's own defaults must be the same ones."""
     crd = SCHEMA["properties"]["spec"]["properties"]
-    required = {"tabPattern": "{year}", "headers": SPEC["headers"],
-                "summary": {k: v for k, v in SPEC["summary"].items() if k != "monthNames"}}
+    required = {name: SPEC[name] for name in SCHEMA["properties"]["spec"]["required"]}
+    assert set(required) == {"startDate", "tabPattern"}
     bare = timesheet.Spec.from_dict(required, name="home")
     assert sorted(bare.work_days) == [timesheet.WEEKDAYS[x] for x in crd["workDays"]["default"]]
     assert bare.ask_after_hour == crd["askAfterHour"]["default"]
@@ -277,8 +413,25 @@ def test_the_sample_object_is_dry_run_parses_and_names_no_spreadsheet():
     timesheet.Spec.from_dict(OBJECT["spec"], name=OBJECT["metadata"]["name"])
     declared = set(SCHEMA["properties"]["spec"]["properties"])
     assert set(OBJECT["spec"]) <= declared
+    assert OBJECT["spec"]["startDate"] == "2027-01-01"
     # This repo is public: the id is an env var, and no field exists that could carry it.
     assert not any("spreadsheet" in key.lower() for key in declared)
+
+
+def test_the_header_fields_are_deleted_not_left_optional():
+    """The controller creates the tab, so there is no header for anyone to configure — in the
+    CRD, the object, or the rule."""
+    declared = set(SCHEMA["properties"]["spec"]["properties"])
+    assert declared == {"startDate", "tabPattern", "workDays", "askAfterHour", "timezone",
+                        "backfillDays", "agentRoute", "dryRun"}
+    assert not {"headers", "summary"} & (declared | set(OBJECT["spec"]))
+    text = (ROOT / "deploy/operator/cleaningtimesheet-home.yml").read_text()
+    assert "REPLACE-ME" not in text and "monthNames" not in text
+    start = SCHEMA["properties"]["spec"]["properties"]["startDate"]
+    import re
+    assert re.match(start["pattern"], OBJECT["spec"]["startDate"])
+    assert re.match(SCHEMA["properties"]["spec"]["properties"]["tabPattern"]["pattern"],
+                    OBJECT["spec"]["tabPattern"])
 
 
 def test_the_kind_is_wired_in_all_four_places():

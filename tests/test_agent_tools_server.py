@@ -242,7 +242,7 @@ def test_initialize_list_and_both_tools_give_over_http_what_stdio_gives(service)
         # Stateless: no session is minted, so there is none to lose on a pod restart.
         assert "Mcp-Session-Id" not in headers
         over_http.append(json.loads(text))
-    assert sheet.written == [("2026", 5, 3, 3.5)]
+    assert sheet.written == [("2026", 4, 2, 3.5)]
 
     twin_sheet = FakeSheet({"2026": year_tab(DEC)})
     with pytest.MonkeyPatch.context() as patch:

@@ -408,10 +408,12 @@ def sheet_port() -> GoogleSheets | None:
 
 def cleaning_timesheet(spec: dict, *, name: str, options: RunOptions | None = None,
                        now: datetime | None = None, sheet=None) -> timesheet.Plan:
-    """One `CleaningTimesheet` pass: read, and — unless dry-run — ask, then recap.
+    """One `CleaningTimesheet` pass: read, and — unless dry-run — create a missing tab, ask,
+    then recap.
 
-    A dry run reads the sheet and performs nothing: no ask, no `_agent` write, no mail. With no
-    sheet configured a dry run still returns the calendar half (`observed=False`); with writes
+    A dry run reads the sheet and performs nothing: no tab created, no ask, no `_agent` write,
+    no mail. A tab it would create is reported (`Plan.create`) and shown as it would read. With
+    no sheet configured a dry run still returns the calendar half (`observed=False`); with writes
     on, a missing sheet, agent or mail transport is a `ConfigurationError` BEFORE anything is
     sent, so a pass never asks and then finds it cannot record that it asked.
     """
@@ -421,7 +423,9 @@ def cleaning_timesheet(spec: dict, *, name: str, options: RunOptions | None = No
     sheet = sheet or sheet_port()
 
     if options.dry_run:
-        return timesheet.plan(now, parsed, sheet) if sheet else timesheet.calendar_only(now, parsed)
+        if not sheet:
+            return timesheet.calendar_only(now, parsed)
+        return _unless_blocked(timesheet.plan(now, parsed, sheet))
 
     if sheet is None:
         missing = [v for v in (ENV_KEY, ENV_SPREADSHEET) if not os.environ.get(v)]
@@ -434,8 +438,26 @@ def cleaning_timesheet(spec: dict, *, name: str, options: RunOptions | None = No
         # `mailer_for` falls back to printing when no transport is configured. Here that would
         # record `recap_sent_at` for a mail that went to a pod's stdout.
         raise ConfigurationError("no mail transport is configured (MAIL_RELAY_URL or SMTP_HOST)")
-    return timesheet.carry_out(timesheet.plan(now, parsed, sheet), parsed,
-                               sheet=sheet, agent=agent, mailer=mailer)
+    result = timesheet.plan(now, parsed, sheet)
+    created: list[str] = []
+    if result.create:
+        # Before reading, and only here — with writes on. Each tab is one all-or-nothing
+        # request, read back and checked; then the pass is planned again against what exists.
+        created = timesheet.create_tabs(result, parsed, sheet)
+        result = timesheet.plan(now, parsed, sheet)
+        result.created = created
+    return _unless_blocked(timesheet.carry_out(result, parsed, sheet=sheet, agent=agent,
+                                               mailer=mailer))
+
+
+def _unless_blocked(result: timesheet.Plan) -> timesheet.Plan:
+    """Fail the pass when a recap is due and the sheet cannot be quoted (an empty rate) —
+    after the ask, which an empty rate must not hold up."""
+    recap = result.recap
+    if recap is not None and recap.state == timesheet.RECAP_BLOCKED:
+        said = "asked about " + result.ask_body()["dates"] + "; " if result.asked else ""
+        raise timesheet.RateMissing(f"{said}the {recap.month} recap was not sent: {recap.problem}")
+    return result
 
 
 # --- sequence -------------------------------------------------------------------------------
