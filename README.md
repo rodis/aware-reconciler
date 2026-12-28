@@ -121,7 +121,7 @@ The whole checklist, with the cleaning timesheet as the worked example:
    one pod the internet can reach, optional so a missing key cannot stop the other services. *`GOOGLE_SHEETS_SA_JSON`, `CLEANING_SPREADSHEET_ID`.*
 5. **If it asks the owner something:** one route entry with its prompt in `infra-automation`'s
    `hermes_webhook_routes`, and one AWX run. This is the only step outside this repo.
-   *The `cleaning-hours` route.*
+   *The `cleaning-hours` route, and the two `cleaning-pay-*` routes.*
 
 No new pod, hostname, token, image, pipeline or agent registration.
 

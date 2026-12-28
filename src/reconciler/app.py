@@ -408,14 +408,17 @@ def sheet_port() -> GoogleSheets | None:
 
 def cleaning_timesheet(spec: dict, *, name: str, options: RunOptions | None = None,
                        now: datetime | None = None, sheet=None) -> timesheet.Plan:
-    """One `CleaningTimesheet` pass: read, and — unless dry-run — create a missing tab, ask,
-    then recap.
+    """One `CleaningTimesheet` pass: read, and — unless dry-run — create a missing tab, ask
+    about hours, send the recaps that are due, then ask about payment.
 
-    A dry run reads the sheet and performs nothing: no tab created, no ask, no `_agent` write,
-    no mail. A tab it would create is reported (`Plan.create`) and shown as it would read. With
+    A dry run reads the sheet and performs nothing: no tab created, nothing sent, no `_agent`
+    write. A tab it would create is reported (`Plan.create`) and shown as it would read. With
     no sheet configured a dry run still returns the calendar half (`observed=False`); with writes
-    on, a missing sheet, agent or mail transport is a `ConfigurationError` BEFORE anything is
-    sent, so a pass never asks and then finds it cannot record that it asked.
+    on, a missing sheet or agent is a `ConfigurationError` BEFORE anything is sent, so a pass
+    never asks and then finds it cannot record that it asked.
+
+    **No mail port.** Everything this service says goes to the agent's webhook routes; whether
+    a mail transport is configured is not looked at.
     """
     options = options or RunOptions()
     parsed = timesheet.Spec.from_dict(spec, name=name)
@@ -433,11 +436,6 @@ def cleaning_timesheet(spec: dict, *, name: str, options: RunOptions | None = No
     agent = agent_for(options)
     if agent is None:
         raise ConfigurationError("AGENT_WEBHOOK_URL is not set (use dryRun to preview)")
-    mailer = mailer_for(options)
-    if isinstance(mailer, ConsoleMailer):
-        # `mailer_for` falls back to printing when no transport is configured. Here that would
-        # record `recap_sent_at` for a mail that went to a pod's stdout.
-        raise ConfigurationError("no mail transport is configured (MAIL_RELAY_URL or SMTP_HOST)")
     result = timesheet.plan(now, parsed, sheet)
     created: list[str] = []
     if result.create:
@@ -446,17 +444,22 @@ def cleaning_timesheet(spec: dict, *, name: str, options: RunOptions | None = No
         created = timesheet.create_tabs(result, parsed, sheet)
         result = timesheet.plan(now, parsed, sheet)
         result.created = created
-    return _unless_blocked(timesheet.carry_out(result, parsed, sheet=sheet, agent=agent,
-                                               mailer=mailer))
+    return _unless_blocked(timesheet.carry_out(result, parsed, sheet=sheet, agent=agent))
 
 
 def _unless_blocked(result: timesheet.Plan) -> timesheet.Plan:
-    """Fail the pass when a recap is due and the sheet cannot be quoted (an empty rate) —
-    after the ask, which an empty rate must not hold up."""
-    recap = result.recap
-    if recap is not None and recap.state == timesheet.RECAP_BLOCKED:
-        said = "asked about " + result.ask_body()["dates"] + "; " if result.asked else ""
-        raise timesheet.RateMissing(f"{said}the {recap.month} recap was not sent: {recap.problem}")
+    """Fail the pass when the sheet could not be quoted (an empty rate, a missing `paid`
+    header) — after everything that could be done was done, which it must not hold up."""
+    if result.blocked:
+        done = []
+        if result.asked:
+            done.append("asked about " + result.ask_body()["dates"])
+        if result.recaps_sent:
+            done.append("sent the " + ", ".join(result.recaps_sent) + " recap")
+        if result.pay_asked:
+            done.append("asked about the payment")
+        said = "; ".join(done) + "; " if done else ""
+        raise timesheet.SheetError(said + "; ".join(result.blocked))
     return result
 
 

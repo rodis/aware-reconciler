@@ -254,7 +254,7 @@ def test_initialize_list_and_both_tools_give_over_http_what_stdio_gives(service)
 
     assert over_http[0]["result"]["serverInfo"]["name"] == "reconciler-agent-tools"
     assert [t["name"] for t in over_http[1]["result"]["tools"]] == [
-        "get_cleaning_timesheet", "record_cleaning_hours"]
+        "get_cleaning_timesheet", "record_cleaning_hours", "record_cleaning_payment"]
     assert json.loads(over_http[3]["result"]["content"][0]["text"]) == {
         "recorded": {"date": "2026-12-22", "hours": 3.5}}
 
@@ -415,7 +415,7 @@ def test_the_real_timesheet_tools_list_and_answer_unavailable_without_their_secr
     with listening(TOOLS) as port:
         _, _, text = request(port, "POST", "/mcp", rpc("tools/list"))
         assert [t["name"] for t in json.loads(text)["result"]["tools"]] == [
-            "get_cleaning_timesheet", "record_cleaning_hours"]
+            "get_cleaning_timesheet", "record_cleaning_hours", "record_cleaning_payment"]
         for message in (call("get_cleaning_timesheet", {}), RECORD):
             status, _, text = request(port, "POST", "/mcp", message)
             result = json.loads(text)["result"]
@@ -482,7 +482,7 @@ def test_importing_the_server_loads_no_service_and_registers_nothing():
     done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
                           env={"PYTHONPATH": str(ROOT / "src"), "PATH": ""})
     assert done.returncode == 0, done.stderr
-    assert done.stdout.strip() == "get_cleaning_timesheet,record_cleaning_hours"
+    assert done.stdout.strip() == "get_cleaning_timesheet,record_cleaning_hours,record_cleaning_payment"
 
 
 def test_the_entrypoint_is_one_explicit_import_per_service():

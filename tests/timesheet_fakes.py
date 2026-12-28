@@ -11,15 +11,18 @@ from reconciler import timesheet_layout as layout
 
 ZURICH = ZoneInfo("Europe/Zurich")
 
-# `startDate` a year before the real object's, so the tests can use 2026 and 2027 dates freely.
+# `startDate` two months before the real object's, so the tests can use late-2026 and 2027
+# dates freely — and no earlier: every ended month from `startDate` on is a month to recap.
 SPEC = {
-    "startDate": "2026-01-01",
+    "startDate": "2026-11-01",
     "tabPattern": "{year}",
     "workDays": ["Mon", "Tue"],
     "askAfterHour": 18,
     "timezone": "Europe/Zurich",
     "backfillDays": 14,
-    "agentRoute": "cleaning-hours",
+    "payAfterHour": 9,
+    "routes": {"hours": "cleaning-hours", "recap": "cleaning-pay-recap",
+               "payAsk": "cleaning-pay-ask"},
 }
 
 
@@ -41,12 +44,14 @@ def d(text: str) -> date:
 
 def year_tab(hours: dict[str, object], months: dict[int, tuple] | None = None, *,
              notes: dict[str, str] | None = None, year: int | None = None,
-             total: tuple | None = (0, 0)) -> list[list]:
+             total: tuple | None = (0, 0), paid: dict[int, object] | None = None,
+             paid_header: bool = True) -> list[list]:
     """A year tab in the real layout, as an unformatted read returns it.
 
     Only the dates given get a row (the reader must not need the others). The months table is
     always there: `months` is `{month: (total hours, rate, amount)}`, and a month not named
-    reads `(0, 10, 0)`. `total=None` leaves the `Total` row out.
+    reads `(0, 10, 0)`. `total=None` leaves the `Total` row out. `paid` is `{month: value}`
+    for the `paid` cells; `paid_header=False` is a tab from before the column existed.
     """
     notes = notes or {}
     if year is None:
@@ -64,9 +69,12 @@ def year_tab(hours: dict[str, object], months: dict[int, tuple] | None = None, *
         grid[month][layout.TOTAL_HOURS] = hours_total
         grid[month][layout.RATE] = rate
         grid[month][layout.AMOUNT] = amount
+        grid[month][layout.PAID] = (paid or {}).get(month, "")
     if total is not None:
         grid[13][layout.MONTH] = layout.TOTAL_LABEL
         grid[13][layout.TOTAL_HOURS], grid[13][layout.AMOUNT] = total
+    if not paid_header:
+        grid = [row[:layout.PAID] for row in grid]
     return grid
 
 
@@ -86,6 +94,8 @@ def computed(rows: list[list]) -> list[list]:
         for col, value in enumerate(row):
             if isinstance(value, layout.DateValue):
                 read.append(serial(value.day))
+            elif isinstance(value, layout.EmptyDate):
+                read.append("")
             elif isinstance(value, layout.Formula):
                 if col == layout.DAY:
                     read.append(row[layout.DATE].day.strftime("%a"))
@@ -150,13 +160,3 @@ class FakeAgent:
         if self.fail:
             raise RuntimeError("the agent is unreachable: connection refused")
         self.calls.append((route, body))
-
-
-class FakeMailer:
-    def __init__(self, fail: bool = False):
-        self.fail, self.sent = fail, []
-
-    def send(self, *, subject, html, text):
-        if self.fail:
-            raise RuntimeError("mail relay unreachable")
-        self.sent.append({"subject": subject, "html": html, "text": text})

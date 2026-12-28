@@ -6,6 +6,7 @@ never a quiet success) and that NOTHING was written.
 
 import ast
 import contextlib
+import datetime
 import io
 import json
 import pathlib
@@ -15,11 +16,16 @@ import pytest
 
 from reconciler import timesheet
 from reconciler.agent_tools import cleaning_timesheet, registry
-from reconciler.agent_tools.cleaning_timesheet import GET_TOOL, RECORD_TOOL, Timesheet
+from reconciler.agent_tools.cleaning_timesheet import (
+    GET_TOOL,
+    PAYMENT_TOOL,
+    RECORD_TOOL,
+    Timesheet,
+)
 from reconciler.agent_tools.registry import Refusal, Unavailable
 from reconciler.agent_tools.server import serve
 from reconciler import timesheet_layout as layout
-from timesheet_fakes import FakeSheet, d, serial, spec, year_tab, zurich
+from timesheet_fakes import FakeSheet, agent_tab, d, serial, spec, year_tab, zurich
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 DEC = {"2026-12-14": 3, "2026-12-15": 0, "2026-12-21": "", "2026-12-22": ""}
@@ -59,8 +65,12 @@ def test_get_needs_no_agent_tab_and_reads_the_sheet_every_call():
     server, sheet = tools()
     assert "2026-12-21" in server.get()["outstanding"]
     sheet.tabs["2026"] = year_tab({**DEC, "2026-12-21": 4})
-    assert "2026-12-21" not in server.get()["outstanding"]
-    assert "_agent" not in {tab for tab, _ in sheet.reads}
+    view = server.get()
+    assert "2026-12-21" not in view["outstanding"]
+    # No `_agent` tab here at all: the hours half does not need it, and with it absent no
+    # recap was ever sent, so no month is waiting for a payment.
+    assert "_agent" not in sheet.tabs and view["unpaid_months"] == []
+    assert "payment_problem" not in view
 
 
 def test_the_tool_and_the_controller_agree_on_what_is_expected():
@@ -272,12 +282,62 @@ def test_the_schema_pins_the_note_too_and_it_is_optional():
 
 def test_the_tool_names_are_pinned():
     """An agent's memory outlives a rename (see `mcp_server.GET_TOOL`)."""
-    assert [t["name"] for t in cleaning_timesheet.TOOLS] == ["get_cleaning_timesheet",
-                                                             "record_cleaning_hours"]
+    assert [t["name"] for t in cleaning_timesheet.TOOLS] == [
+        "get_cleaning_timesheet", "record_cleaning_hours", "record_cleaning_payment"]
+
+
+def _said(tool) -> str:
+    return " ".join(tool["description"].split())
+
+
+def test_the_descriptions_alone_tell_a_session_that_never_saw_the_question_what_to_do():
+    """The question lands in General; the owner may answer in another topic, which is another
+    session with no memory of it. The descriptions are all that session is given, so the
+    phrases that carry the procedure are pinned: when to start, with which tool, and why."""
+    get, record = _said(GET_TOOL), _said(RECORD_TOOL)
+
+    # What sets it off: the three things the owner may say.
+    assert "Call this FIRST whenever the owner mentions cleaning hours or the cleaner, " \
+           "or gives hours for a day" in get
+    # Without having seen the question.
+    assert "even if nobody asked about it in this conversation" in get
+    assert "another conversation that you cannot see" in get
+    assert "You do not remember what was asked earlier" in get
+    assert "Never answer from memory" in get
+    # The order: read, then record.
+    assert "then use record_cleaning_hours" in get
+    assert "ALWAYS call get_cleaning_timesheet first" in record
+    assert "a question you do not remember asking" in record
+    assert "must be one of the outstanding dates from get_cleaning_timesheet" in record
+    # And never a guess.
+    assert "ASK which day" in record
+    assert "never guess a date and never invent a number" in record
+
+
+def test_both_descriptions_keep_cleaning_hours_away_from_invoices_and_cycles():
+    """Found on the host: given cleaning hours, the agent called the invoice reader
+    (`list_cycles`) and offered to put the hours on an invoice."""
+    get, record = _said(GET_TOOL), _said(RECORD_TOOL)
+    for said in (get, record):
+        assert "Cleaning hours have nothing to do with invoices or reconciler cycles" in said
+    assert "do not look for them with the cycle or invoice tools (list_cycles" in get
+    assert "never offer to put them on an invoice" in get
+    assert "These two tools are the only ones for cleaning hours" in get
+    assert "never onto an invoice" in record
+    assert "never through the cycle or invoice tools" in record
+
+
+def test_each_description_names_the_other_tool_exactly_as_it_is_registered():
+    assert RECORD_TOOL["name"] in _said(GET_TOOL)
+    assert GET_TOOL["name"] in _said(RECORD_TOOL)
+    assert registry.DEFAULT.get(GET_TOOL["name"]).listing()["description"] \
+        == GET_TOOL["description"]
+    assert registry.DEFAULT.get(RECORD_TOOL["name"]).listing()["description"] \
+        == RECORD_TOOL["description"]
 
 
 def test_both_tools_are_registered_with_the_schemas_this_module_declares():
-    for declared in (GET_TOOL, RECORD_TOOL):
+    for declared in (GET_TOOL, RECORD_TOOL, PAYMENT_TOOL):
         assert registry.DEFAULT.get(declared["name"]).listing() == declared
 
 
@@ -311,7 +371,7 @@ def test_serve_handles_initialize_list_and_both_tools():
     )
     assert [r["id"] for r in replies] == [1, 2, 3, 4]
     assert replies[0]["result"]["serverInfo"]["name"] == "reconciler-agent-tools"
-    assert len(replies[1]["result"]["tools"]) == 2
+    assert len(replies[1]["result"]["tools"]) == 3
     assert json.loads(replies[2]["result"]["content"][0]["text"])["outstanding"]
     assert "isError" not in replies[3]["result"]
     assert json.loads(replies[3]["result"]["content"][0]["text"]) == {
@@ -429,6 +489,180 @@ def test_config_is_resolved_on_call_not_at_import_and_a_failure_is_not_remembere
     assert isinstance(first, Timesheet) and cleaning_timesheet.tools() is first   # then kept
 
 
+# --- the payment tool -----------------------------------------------------------------------
+
+RECAPPED = {"2026-11": ("2026-12-26T09:00:00+01:00", "2026-12-01T09:00:00+01:00")}
+NOV_ROW = 11                                      # November's row in the months table
+
+
+def pay_tools(agent=RECAPPED, paid=None, now=NOW, grid=None):
+    """November 2026 has ended, its recap went out, and nobody has said it was paid."""
+    tabs = {"2026": year_tab(DEC, {11: (25, 25, 625)}, paid=paid) if grid is None else grid}
+    if agent is not None:
+        tabs["_agent"] = agent_tab(agent)
+    sheet = FakeSheet(tabs)
+    return Timesheet(spec(), sheet, clock=lambda: now), sheet
+
+
+def test_a_payment_is_todays_date_written_into_that_months_paid_cell_and_nothing_else():
+    server, sheet = pay_tools()
+    assert server.record_payment("2026-11") == {
+        "recorded": {"month": "2026-11", "paid": "2026-12-27"}}
+    # One cell: the `paid` column of November's row. A date as the sheet keeps dates — a
+    # serial number — and never text.
+    assert sheet.written == [("2026", NOV_ROW, layout.PAID, serial(d("2026-12-27")))]
+    assert sheet.written_together == [] and sheet.appended == [] and sheet.created == []
+    assert isinstance(sheet.written[0][3], int)
+
+
+def test_the_date_is_the_tools_own_and_is_todays_in_the_timesheets_zone():
+    # 23:30 UTC on the 27th is already the 28th in Zurich.
+    late = datetime.datetime(2026, 12, 27, 23, 30, tzinfo=datetime.UTC)
+    server, sheet = pay_tools(now=late)
+    assert server.record_payment("2026-11")["recorded"]["paid"] == "2026-12-28"
+    assert sheet.written[0][3] == serial(d("2026-12-28"))
+
+
+def test_the_payment_tool_takes_a_month_and_nothing_else_no_amount_and_no_date():
+    schema = PAYMENT_TOOL["inputSchema"]
+    assert set(schema["properties"]) == {"month"} and schema["required"] == ["month"]
+    assert schema["additionalProperties"] is False
+    assert re.match(schema["properties"]["month"]["pattern"], "2026-11")
+    for bad in ("2026-13", "2026-00", "2026-1", "26-11", "2026-11-27", "November 2026"):
+        assert not re.match(schema["properties"]["month"]["pattern"], bad), bad
+    import inspect
+    assert list(inspect.signature(Timesheet.record_payment).parameters) == ["self", "month"]
+
+    # And a caller that ignores the schema is refused, with nothing written.
+    for extra in ({"amount": 625}, {"date": "2026-12-01"}, {"paid": "2026-12-01"},
+                  {"hours": 3}):
+        server, sheet = pay_tools()
+        (reply,) = drive(server, call("record_cleaning_payment", {"month": "2026-11", **extra}))
+        assert reply["result"]["isError"] is True
+        assert "takes only month" in reply["result"]["content"][0]["text"]
+        assert sheet.untouched
+
+
+@pytest.mark.parametrize("month", ["2026-13", "2026-1", "November", "", None, 202611,
+                                   "2026-11-27"])
+def test_a_month_must_be_a_real_yyyy_mm(month):
+    server, sheet = pay_tools()
+    with pytest.raises(Refusal, match="month is required and must be YYYY-MM"):
+        server.record_payment(month)
+    assert sheet.untouched and sheet.reads == []
+
+
+def test_a_month_that_has_not_ended_or_is_before_start_date_is_refused():
+    server, sheet = pay_tools(agent={**RECAPPED, "2026-12": ("", "2026-12-20T09:00:00+01:00"),
+                                     "2026-10": ("", "2026-11-01T09:00:00+01:00")})
+    with pytest.raises(Refusal, match="2026-12 has not ended yet"):
+        server.record_payment("2026-12")              # the current month, even if "recapped"
+    with pytest.raises(Refusal, match="2027-03 has not ended yet"):
+        server.record_payment("2027-03")
+    with pytest.raises(Refusal, match="2026-10 is before the timesheet starts"):
+        server.record_payment("2026-10")
+    assert sheet.untouched
+
+
+def test_a_month_whose_recap_was_not_sent_is_refused_nothing_was_asked():
+    for agent in ({}, {"2026-11": ("2026-12-26T09:00:00+01:00", "")}, None):   # None: no tab
+        server, sheet = pay_tools(agent=agent)
+        with pytest.raises(Refusal, match="the recap for 2026-11 has not been sent"):
+            server.record_payment("2026-11")
+        assert sheet.untouched
+
+
+def test_a_month_with_no_row_in_the_months_table_is_refused_and_no_row_is_added():
+    grid = year_tab(DEC, {11: (25, 25, 625)})
+    grid[NOV_ROW][layout.MONTH] = "November"          # text, not a date: not a month row
+    server, sheet = pay_tools(grid=grid)
+    with pytest.raises(Refusal, match="no row for 2026-11 in its months table"):
+        server.record_payment("2026-11")
+    assert sheet.untouched
+
+
+@pytest.mark.parametrize("existing", [46000, "2026-12-03", "yes", "paid in cash", 0, False])
+def test_a_paid_cell_that_already_holds_something_is_never_overwritten(existing):
+    server, sheet = pay_tools(paid={11: existing})
+    with pytest.raises(Refusal, match="2026-11 is already marked paid.*never overwrites"):
+        server.record_payment("2026-11")
+    assert sheet.untouched
+
+
+def test_a_tab_without_the_paid_header_is_an_error_naming_it_not_a_write():
+    server, sheet = pay_tools(grid=year_tab(DEC, {11: (25, 25, 625)}, paid_header=False))
+    with pytest.raises(timesheet.SheetError, match="header 'paid' not found in row 1"):
+        server.record_payment("2026-11")
+    assert sheet.untouched
+
+
+def test_the_payment_tool_reads_fresh_and_through_the_protocol_answers_what_it_wrote():
+    server, sheet = pay_tools()
+    (reply,) = drive(server, call("record_cleaning_payment", {"month": "2026-11"}))
+    assert "isError" not in reply["result"]
+    assert json.loads(reply["result"]["content"][0]["text"]) == {
+        "recorded": {"month": "2026-11", "paid": "2026-12-27"}}
+    # The owner typed a date meanwhile: the next call sees it and refuses.
+    sheet.tabs["2026"][NOV_ROW][layout.PAID] = serial(d("2026-12-27"))
+    (reply,) = drive(server, call("record_cleaning_payment", {"month": "2026-11"}))
+    assert reply["result"]["isError"] is True
+    assert "already marked paid" in reply["result"]["content"][0]["text"]
+    assert len(sheet.written) == 1
+
+
+def test_get_lists_the_unpaid_months_by_key_and_quotes_no_money():
+    server, sheet = pay_tools()
+    view = server.get()
+    assert view["unpaid_months"] == ["2026-11"] and "payment_problem" not in view
+    # Not the amount, not the rate, not the hours total: money reaches the owner from the
+    # sheet through the controller's template, never through a model.
+    assert "625" not in json.dumps(view) and "amount" not in json.dumps(view)
+    assert sheet.untouched
+
+    paid, _ = pay_tools(paid={11: serial(d("2026-12-03"))})
+    assert paid.get()["unpaid_months"] == []
+    not_recapped, _ = pay_tools(agent={})
+    assert not_recapped.get()["unpaid_months"] == []
+
+
+def test_get_and_the_controller_agree_on_which_months_are_unpaid():
+    for paid in (None, {11: serial(d("2026-12-03"))}):
+        server, sheet = pay_tools(paid=paid)
+        plan = timesheet.plan(NOW, spec(), sheet)
+        assert server.get()["unpaid_months"] == [recap.month for recap in plan.unpaid]
+
+
+def test_get_still_answers_about_hours_when_the_months_table_cannot_be_read():
+    server, _ = pay_tools(grid=year_tab(DEC, {11: (25, 25, 625)}, paid_header=False))
+    view = server.get()
+    assert view["outstanding"] == ["2026-12-21", "2026-12-22"]
+    assert view["unpaid_months"] == []
+    assert view["payment_problem"] == "header 'paid' not found in row 1 of tab '2026'"
+
+
+def test_the_payment_description_alone_says_when_to_record_and_when_not_to():
+    pay, get = _said(PAYMENT_TOOL), _said(GET_TOOL)
+    # Only on a clear yes.
+    assert "ONLY when the owner clearly confirms they made the payment" in pay
+    assert "'Not yet', 'later', silence or anything unclear records nothing" in pay
+    # Read first; which month; never a guess.
+    assert "ALWAYS call get_cleaning_timesheet first" in pay
+    assert "`month` is YYYY-MM and must be one of them" in pay
+    assert "If more than one month is unpaid and the owner does not say which, ASK which " \
+           "month" in pay
+    assert "never guess a month" in pay
+    # No amount, in either direction.
+    assert "The tool takes no amount and no date" in pay
+    assert "never state, compute or correct an amount yourself" in pay
+    assert "it moves no money" in pay
+    assert "nothing to do with invoices or reconciler cycles" in pay
+    # And the reader points at it.
+    assert "It also returns unpaid_months" in get
+    assert "when the owner says they paid the cleaner" in get
+    assert "then use record_cleaning_payment" in get
+    assert registry.DEFAULT.get(PAYMENT_TOOL["name"]).listing() == PAYMENT_TOOL
+
+
 # --- the guarantees -------------------------------------------------------------------------
 
 def _names(path):
@@ -445,10 +679,10 @@ def _names(path):
     return imported, used
 
 
-def test_the_writer_can_only_write_the_hours_cell_and_its_note():
+def test_the_writer_can_only_write_the_hours_cell_its_note_and_a_paid_cell():
     """Structural: the only write methods this module reaches are `write_cell` and
-    `write_cells`. It never appends (a row is never added), never creates a tab, and never
-    touches the reconciler's store."""
+    `write_cells`. It never appends (a row is never added), never creates a tab, never tells
+    the agent anything, and never touches the reconciler's store."""
     imported, used = _names(ROOT / "src/reconciler/agent_tools/cleaning_timesheet.py")
     assert "write_cell" in used and "write_cells" in used
     for forbidden in ("append_row", "create_tab", "create_tabs", "Formula", "carry_out", "record_agent", "MysqlWriter", "MysqlMilestones",
