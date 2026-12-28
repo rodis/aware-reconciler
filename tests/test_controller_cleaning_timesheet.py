@@ -501,9 +501,45 @@ def test_the_crd_and_the_rule_agree_on_the_defaults():
     assert set(crd["workDays"]["items"]["enum"]) == set(timesheet.WEEKDAYS)
 
 
-def test_the_sample_object_is_dry_run_parses_and_names_no_spreadsheet():
+def test_the_home_object_as_it_is_deployed_goes_live_quietly(ports):
+    """`home` says `dryRun: false`. What the cluster then does with it, pass by pass, around
+    its `startDate` — the object itself, through the controller's own driver setting."""
+    agent, _ = ports
+    spec, dry_run = OBJECT["spec"], OBJECT["spec"].get("dryRun", True)
+    assert dry_run is False
+
+    # Any pass before 1 January, Zurich time: nothing. The sheet is not read, no tab is made.
+    book = FakeSheet({})
+    for now in (zurich(2026, 12, 29, 19), zurich(2026, 12, 31, 23, 50)):
+        plan = run(spec, book, dry_run=dry_run, now=now)
+        status = cleaning_timesheet._status(plan, dry_run=dry_run)
+        assert status["phase"] == "InSync" and status["expected"] == 0
+        assert status["message"] == "nothing is expected before startDate; the sheet was not read"
+    assert book.reads == [] and book.untouched and agent.calls == []
+
+    # The first pass of 1 January (a Friday): the year's tab and `_agent` are created, and
+    # that is all — no work day has come yet, and no month of the service has ended.
+    plan = run(spec, book, dry_run=dry_run, now=zurich(2027, 1, 1, 0, 5))
+    status = cleaning_timesheet._status(plan, dry_run=dry_run)
+    assert [tab for tab, _ in book.created] == ["2027", "_agent"]
+    assert status["phase"] == "InSync" and status["unpaid"] == [] and status["recap"] is None
+    assert status["message"] == "created tab '2027', '_agent'; all 0 expected day(s) have hours"
+    assert agent.calls == [] and book.appended == [] and book.written == []
+
+    # Nothing is said until the first work day's evening: Monday the 4th, 18:00.
+    for now in (zurich(2027, 1, 3, 19), zurich(2027, 1, 4, 17, 50)):
+        run(spec, book, dry_run=dry_run, now=now)
+    assert agent.calls == [] and len(book.created) == 2
+    run(spec, book, dry_run=dry_run, now=zurich(2027, 1, 4, 18))
+    assert agent.calls == [("cleaning-hours", {"event": "hours_outstanding", "timesheet": "home",
+                                               "dates": "2027-01-04", "count": 1})]
+
+
+def test_the_home_object_acts_parses_and_names_no_spreadsheet():
     assert OBJECT["kind"] == CRD["spec"]["names"]["kind"]
-    assert OBJECT["spec"]["dryRun"] is True
+    # Go-live: the object asks to act. The CRD's default stays dry-run (pinned above), so an
+    # object that does not say so still cannot.
+    assert OBJECT["spec"]["dryRun"] is False
     assert OBJECT["metadata"]["annotations"]["argocd.argoproj.io/sync-options"] == (
         "SkipDryRunOnMissingResource=true")
     timesheet.Spec.from_dict(OBJECT["spec"], name=OBJECT["metadata"]["name"])
