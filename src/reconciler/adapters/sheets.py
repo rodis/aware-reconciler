@@ -217,11 +217,17 @@ class GoogleSheets:
         logger.info("wrote %s", target)
 
     def append_row(self, tab: str, values: list) -> None:
-        """Append one row after the tab's last one, raw."""
-        self._call("POST", f"{quoted(tab)}!A1:append",
-                   {"valueInputOption": "RAW", "insertDataOption": "INSERT_ROWS"},
-                   f"append to tab {tab!r}",
-                   {"majorDimension": "ROWS", "values": [list(values)]})
+        """Append one row after the tab's last one, raw.
+
+        `:append` is the METHOD, not part of the range: it goes on the URL after the encoded
+        range, as a literal colon. Encoded with the range (`%3Aappend`) the API does not see
+        a method at all and answers 400 with an HTML page.
+        """
+        target = urllib.parse.quote(f"{quoted(tab)}!A1", safe="")
+        self._request("POST", f"/values/{target}:append",
+                      {"valueInputOption": "RAW", "insertDataOption": "INSERT_ROWS"},
+                      f"append to tab {tab!r}",
+                      {"majorDimension": "ROWS", "values": [list(values)]})
         logger.info("appended a row to %s", tab)
 
 

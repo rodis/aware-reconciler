@@ -186,8 +186,10 @@ def test_an_append_is_one_raw_row(client, monkeypatch):
 
     (request,) = fake.api
     assert request.get_method() == "POST"
-    assert urllib.parse.unquote(urllib.parse.urlsplit(request.full_url).path).endswith(
-        "/values/'_agent'!A1:append")
+    # The RAW url, not an unquoted one: `:append` is the method and must reach Google as a
+    # literal colon after the encoded range. Unquoting first hid `%3Aappend`, which Google
+    # answers with a 400 — found on the first real append.
+    assert request.full_url.split("?")[0].endswith("/values/%27_agent%27%21A1:append")
     assert _query(request) == {"valueInputOption": "RAW", "insertDataOption": "INSERT_ROWS"}
     assert json.loads(request.data)["values"] == [
         ["2026-12-22", "2026-12-27T18:05:00+01:00", ""]]
