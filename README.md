@@ -77,6 +77,8 @@ Producer renders it here, consumer verifies its copy.
 | `src/reconciler/core.py` | `Cycle`, `Milestone`, and the ports. Imports nothing |
 | `src/reconciler/adapters/` | the outside world: MySQL, Postgres, Gmail, mail, LLM, PDF |
 | `src/reconciler/actions/` | what an `act` stage can do |
+| `src/reconciler/controllers/` | the operator: one Kopf controller per kind, listed in `entrypoint.py` |
+| `src/reconciler/agent_tools/` | the agent-tools service: what the agent may call, listed in `entrypoint.py` |
 | `migrations/` | numbered SQL, applied in order |
 | `deploy/` | kustomize + the CronWorkflows |
 
@@ -84,6 +86,71 @@ Producer renders it here, consumer verifies its copy.
 uv sync --extra dev
 uv run pytest
 ```
+
+## Adding a service
+
+Not everything here is a `processes/*.yml`. A **service** is a small rule of its own — the
+cleaning timesheet asks how many hours were worked and records the answer in a spreadsheet — and
+this repo is built so that adding one is code, not infrastructure. Two things run in the cluster
+and both are shared:
+
+| host | what a service registers with it | where |
+| :-- | :-- | :-- |
+| the operator | its controller | a line in `src/reconciler/controllers/entrypoint.py` |
+| the agent-tools service | the tools the agent may call for it | a line in `src/reconciler/agent_tools/entrypoint.py` |
+
+The agent-tools service is one Deployment (`aware-agent-tools`), one hostname, one bearer token
+(`AGENT_TOOLS_TOKEN`) and one registration on the agent's side, speaking MCP over HTTP. Every
+service's tools are in its one list.
+
+The whole checklist, with the cleaning timesheet as the worked example:
+
+1. **Its rule module, with tests.** Ports injected, returns a plan, performs nothing.
+   *`src/reconciler/timesheet.py`, `tests/test_timesheet.py`.* An adapter beside it if it talks
+   to something new (*`adapters/sheets.py`*).
+2. **If it reconciles:** a controller module and a line in `controllers/entrypoint.py`; a CRD;
+   the resource and its `/status` in the Role in `deploy/operator/rbac.yml`; the CRD and a sample
+   object in `deploy/kustomization.yml`.
+   *`controllers/cleaning_timesheet.py`, `deploy/crds/cleaningtimesheet.yml`,
+   `deploy/operator/cleaningtimesheet-home.yml`.*
+3. **If the agent acts for it:** a tools module and a line in `agent_tools/entrypoint.py`.
+   *`agent_tools/cleaning_timesheet.py`.*
+4. **Its secrets:** keys in Doppler (`kafka-aiven-credentials/reconciler`). The operator gets
+   them by `envFrom` with no manifest change; the tools pod gets **one `secretKeyRef` line
+   each** in `deploy/operator/agent-tools.yml`, because it is the one pod the internet can
+   reach. *`GOOGLE_SHEETS_SA_JSON`, `CLEANING_SPREADSHEET_ID`.*
+5. **If it asks the owner something:** one route entry with its prompt in `infra-automation`'s
+   `hermes_webhook_routes`, and one AWX run. This is the only step outside this repo.
+   *The `cleaning-hours` route.*
+
+No new pod, hostname, token, image, pipeline or agent registration.
+
+### Rules for a tools module
+
+They are what keep one shared service from becoming one shared failure. Tests hold each of them
+for the modules that exist; a new module should arrive with the same.
+
+- **Register with `@register_tool(name, description, input_schema)`**
+  (`agent_tools/registry.py`). The function takes the call's arguments as a `dict` and returns a
+  `dict`.
+- **The name carries the service's noun** — `record_cleaning_hours`, not `record_hours`. All
+  tools share one list, and a duplicate name stops the process at import.
+- **Pin the arguments in the schema** (`type`, `pattern`, `minimum`, `required`,
+  `additionalProperties: false`) and check them again in the function. A description is not a
+  constraint.
+- **Resolve config and secrets on call, never at import.** If something is missing, raise
+  `Unavailable` naming it — never its value. The tool still lists, and every other service's
+  tools keep working. The only thing that stops the server starting is its own token.
+- **Fail closed, and say so.** Raise `Refusal` with words the agent can relay to the owner; never
+  return quietly having done nothing. One token opens every tool, so a tool's own refusals are
+  what that token is worth — write them down in the module's docstring.
+- **A tool is a function of its arguments and recorded state.** No session, nothing remembered
+  between calls.
+- **Import the rule; never a controller, never the reader** (`mcp_server.py`, which stays
+  read-only by construction), never the server.
+- **If it needs the operator's object** (work days, header names), mount that object as a file —
+  a `configMapGenerator` entry in `deploy/kustomization.yml` over the same YAML the operator
+  applies — rather than reading the Kubernetes API. The pod has no service-account token.
 
 ## A note on the example process
 

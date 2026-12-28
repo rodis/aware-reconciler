@@ -1,4 +1,4 @@
-"""The timesheet MCP server: the first real write tool, and what it refuses.
+"""The cleaning timesheet's agent tools: the first real write tool, and what it refuses.
 
 Every refusal is tested for two things at once — that the agent is TOLD (an error it can relay,
 never a quiet success) and that NOTHING was written.
@@ -13,8 +13,11 @@ import re
 
 import pytest
 
-from reconciler import timesheet, timesheet_mcp
-from reconciler.timesheet_mcp import GET_TOOL, RECORD_TOOL, Refusal, Timesheet, serve
+from reconciler import timesheet
+from reconciler.agent_tools import cleaning_timesheet, registry
+from reconciler.agent_tools.cleaning_timesheet import GET_TOOL, RECORD_TOOL, Timesheet
+from reconciler.agent_tools.registry import Refusal, Unavailable
+from reconciler.agent_tools.server import serve
 from timesheet_fakes import FakeSheet, d, serial, spec, year_tab, zurich
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -166,18 +169,25 @@ def test_the_schema_pins_both_fields_rather_than_describing_them():
 
 def test_the_tool_names_are_pinned():
     """An agent's memory outlives a rename (see `mcp_server.GET_TOOL`)."""
-    assert [t["name"] for t in timesheet_mcp.TOOLS] == ["get_cleaning_timesheet",
-                                                        "record_cleaning_hours"]
-    assert timesheet_mcp.SERVER_NAME == "reconciler-timesheet"
+    assert [t["name"] for t in cleaning_timesheet.TOOLS] == ["get_cleaning_timesheet",
+                                                             "record_cleaning_hours"]
+
+
+def test_both_tools_are_registered_with_the_schemas_this_module_declares():
+    for declared in (GET_TOOL, RECORD_TOOL):
+        assert registry.DEFAULT.get(declared["name"]).listing() == declared
 
 
 # --- the protocol ---------------------------------------------------------------------------
 
 def drive(server, *messages):
+    """Through the real registry and the real stdio loop, with `server` as what the two
+    registered functions resolve to."""
     pipe = io.StringIO("".join(json.dumps(m) + "\n" for m in messages))
     out = io.StringIO()
-    with contextlib.redirect_stdout(out):
-        serve(server, stdin=pipe)
+    with pytest.MonkeyPatch.context() as patch, contextlib.redirect_stdout(out):
+        patch.setattr(cleaning_timesheet, "_resolved", server)
+        serve(registry.DEFAULT, stdin=pipe)
     return [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
 
 
@@ -197,7 +207,7 @@ def test_serve_handles_initialize_list_and_both_tools():
         call("record_cleaning_hours", {"date": "2026-12-22", "hours": 3.5}, 4),
     )
     assert [r["id"] for r in replies] == [1, 2, 3, 4]
-    assert replies[0]["result"]["serverInfo"]["name"] == "reconciler-timesheet"
+    assert replies[0]["result"]["serverInfo"]["name"] == "reconciler-agent-tools"
     assert len(replies[1]["result"]["tools"]) == 2
     assert json.loads(replies[2]["result"]["content"][0]["text"])["outstanding"]
     assert "isError" not in replies[3]["result"]
@@ -231,7 +241,8 @@ def test_a_failed_write_is_an_error_result_and_the_session_survives():
     replies = drive(server, call("record_cleaning_hours", {"date": "2026-12-22", "hours": 3}),
                     {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
     assert replies[0]["result"]["isError"] is True
-    assert "nothing recorded" in replies[0]["result"]["content"][0]["text"]
+    assert replies[0]["result"]["content"][0]["text"].startswith("failed: ")
+    assert "HTTP 403" in replies[0]["result"]["content"][0]["text"]
     assert replies[1]["result"]["tools"]
 
 
@@ -241,39 +252,67 @@ def test_an_unknown_tool_is_refused():
     assert reply["result"]["isError"] is True
 
 
-# --- configuration --------------------------------------------------------------------------
+# --- configuration, resolved on call ---------------------------------------------------------
 
 def test_the_spec_is_read_from_the_operators_own_object_file():
     """One authored copy: the file the tool reads is the object the operator runs."""
-    loaded = timesheet_mcp.load_spec(ROOT / "deploy/operator/cleaningtimesheet-home.yml")
+    loaded = cleaning_timesheet.load_spec(ROOT / "deploy/operator/cleaningtimesheet-home.yml")
     assert loaded.name == "home" and loaded.timezone == "Europe/Zurich"
     assert sorted(loaded.work_days) == [0, 1]
-    assert timesheet_mcp.DEFAULT_OBJECT == ROOT / "deploy/operator/cleaningtimesheet-home.yml"
+    assert cleaning_timesheet.DEFAULT_OBJECT == ROOT / "deploy/operator/cleaningtimesheet-home.yml"
 
 
 def test_a_file_that_is_not_a_cleaning_timesheet_is_refused(tmp_path):
     other = tmp_path / "x.yml"
     other.write_text("kind: SenderPurge\nspec: {}\n")
     with pytest.raises(ValueError, match="not a CleaningTimesheet"):
-        timesheet_mcp.load_spec(other)
+        cleaning_timesheet.load_spec(other)
 
 
-def test_main_exits_2_naming_whatever_is_missing(monkeypatch, capsys):
+KEY = json.dumps({"client_email": "a@b", "private_key": "k"})
+
+
+def test_missing_config_is_unavailable_naming_whatever_is_missing(tmp_path):
+    with pytest.raises(Unavailable, match="GOOGLE_SHEETS_SA_JSON and CLEANING_SPREADSHEET_ID"):
+        cleaning_timesheet.from_env({})
+    with pytest.raises(Unavailable, match="GOOGLE_SHEETS_SA_JSON not set") as caught:
+        cleaning_timesheet.from_env({"CLEANING_SPREADSHEET_ID": "x"})
+    assert "CLEANING_SPREADSHEET_ID" not in str(caught.value)
+
+    # A key that will not parse is named, and never echoed: this text goes to the agent.
+    with pytest.raises(Unavailable, match="neither JSON nor base64") as caught:
+        cleaning_timesheet.from_env({"GOOGLE_SHEETS_SA_JSON": "not-json-secret",
+                                     "CLEANING_SPREADSHEET_ID": "x"})
+    assert "not-json-secret" not in str(caught.value)
+
+    env = {"GOOGLE_SHEETS_SA_JSON": KEY, "CLEANING_SPREADSHEET_ID": "x"}
+    with pytest.raises(Unavailable, match="/nonexistent/object.yml"):
+        cleaning_timesheet.from_env({**env, "CLEANING_TIMESHEET_OBJECT": "/nonexistent/object.yml"})
+    broken = tmp_path / "broken.yml"
+    broken.write_text("kind: [unclosed\n")
+    with pytest.raises(Unavailable, match="not configured"):
+        cleaning_timesheet.from_env({**env, "CLEANING_TIMESHEET_OBJECT": str(broken)})
+
+    assert isinstance(cleaning_timesheet.from_env(env), Timesheet)        # the default object
+
+
+def test_config_is_resolved_on_call_not_at_import_and_a_failure_is_not_remembered(monkeypatch):
+    """The module is already imported and registered — with nothing configured. The error
+    arrives when a tool is called, and the next call tries again."""
+    monkeypatch.setattr(cleaning_timesheet, "_resolved", None)
     monkeypatch.delenv("GOOGLE_SHEETS_SA_JSON", raising=False)
+    monkeypatch.delenv("CLEANING_SPREADSHEET_ID", raising=False)
+    get = registry.DEFAULT.get("get_cleaning_timesheet").fn
+    with pytest.raises(Unavailable, match="GOOGLE_SHEETS_SA_JSON"):
+        get({})
+    with pytest.raises(Unavailable):
+        registry.DEFAULT.get("record_cleaning_hours").fn({"date": "2026-12-22", "hours": 3})
+
+    monkeypatch.setenv("GOOGLE_SHEETS_SA_JSON", KEY)
     monkeypatch.setenv("CLEANING_SPREADSHEET_ID", "x")
-    assert timesheet_mcp.main([]) == 2
-    assert "GOOGLE_SHEETS_SA_JSON" in capsys.readouterr().err
-
-    monkeypatch.setenv("GOOGLE_SHEETS_SA_JSON", "not-json-secret")
-    assert timesheet_mcp.main([]) == 2
-    err = capsys.readouterr().err
-    assert "neither JSON nor base64" in err and "not-json-secret" not in err
-
-    monkeypatch.setenv("GOOGLE_SHEETS_SA_JSON",
-                       json.dumps({"client_email": "a@b", "private_key": "k"}))
-    monkeypatch.setenv("CLEANING_TIMESHEET_OBJECT", "/nonexistent/object.yml")
-    assert timesheet_mcp.main([]) == 2
-    assert "/nonexistent/object.yml" in capsys.readouterr().err
+    monkeypatch.delenv("CLEANING_TIMESHEET_OBJECT", raising=False)
+    first = cleaning_timesheet.tools()
+    assert isinstance(first, Timesheet) and cleaning_timesheet.tools() is first   # then kept
 
 
 # --- the guarantees -------------------------------------------------------------------------
@@ -295,7 +334,7 @@ def _names(path):
 def test_the_writer_can_only_write_one_cell():
     """Structural: the only write method this module reaches is `write_cell`. It never appends
     (a row is never added) and never touches the reconciler's store."""
-    imported, used = _names(ROOT / "src/reconciler/timesheet_mcp.py")
+    imported, used = _names(ROOT / "src/reconciler/agent_tools/cleaning_timesheet.py")
     assert "write_cell" in used
     for forbidden in ("append_row", "carry_out", "record_agent", "MysqlWriter", "MysqlMilestones",
                       "notify", "send"):
@@ -303,11 +342,21 @@ def test_the_writer_can_only_write_one_cell():
     assert not any("mcp_server" in name or "mysql" in name for name in imported)
 
 
+def test_the_tools_module_imports_its_rule_never_a_controller_the_reader_or_the_server():
+    imported, _ = _names(ROOT / "src/reconciler/agent_tools/cleaning_timesheet.py")
+    assert "reconciler.timesheet" in imported or "timesheet" in imported
+    for name in imported:
+        assert "controllers" not in name, f"imports a controller: {name}"
+        assert "mcp_server" not in name, f"imports the reader: {name}"
+        assert name not in ("reconciler.agent_tools.server", "server", "reconciler.app", "app")
+
+
 def test_the_reader_does_not_import_the_writer():
     """The read server stays read-only by construction: nothing of the timesheet or of the
     sheets adapter is reachable from it."""
     imported, used = _names(ROOT / "src/reconciler/mcp_server.py")
-    assert not any("timesheet" in name or "sheets" in name for name in imported)
+    assert not any("timesheet" in name or "sheets" in name or "agent_tools" in name
+                   for name in imported)
     assert "write_cell" not in used and "append_row" not in used
 
 
@@ -315,5 +364,7 @@ def test_the_console_script_is_declared():
     import tomllib
 
     scripts = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["scripts"]
-    assert scripts["reconciler-timesheet-mcp"] == "reconciler.timesheet_mcp:main"
+    assert scripts["reconciler-agent-tools"] == "reconciler.agent_tools.server:main"
+    assert "reconciler-timesheet-mcp" not in scripts          # the standalone server is gone
+    assert not (ROOT / "src/reconciler/timesheet_mcp.py").exists()
     assert scripts["reconciler-mcp"] == "reconciler.mcp_server:main"
