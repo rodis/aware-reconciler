@@ -9,7 +9,7 @@
 #   leaves the other running.
 # - Secrets by `secretKeyRef`, one line each, NOT `envFrom`. `reconciler-credentials` also holds
 #   the MySQL DSN and the relay token; this pod gets what its tools need and no more.
-#   ADDING A SERVICE'S TOOLS: one `secretKeyRef` line per secret it reads, below.
+#   ADDING A SERVICE'S TOOLS: one `secretKeyRef` per secret it reads, below, `optional: true`.
 # - No service-account token. The pod never talks to the Kubernetes API: a tool's config is the
 #   operator's own object, mounted as a file.
 # - Only `/mcp` is routed outside; `/healthz` is for the kubelet.
@@ -63,13 +63,18 @@ spec:
             - name: AGENT_TOOLS_TOKEN
               valueFrom:
                 secretKeyRef: {name: reconciler-credentials, key: AGENT_TOOLS_TOKEN}
-            # The cleaning timesheet's.
+            # The cleaning timesheet's. `optional: true` on every TOOL secret, and never on the
+            # token above: a key missing from the Secret must leave that service's tools
+            # answering "unavailable", not the whole pod in CreateContainerConfigError with
+            # every other service's tools gone.
             - name: GOOGLE_SHEETS_SA_JSON
               valueFrom:
-                secretKeyRef: {name: reconciler-credentials, key: GOOGLE_SHEETS_SA_JSON}
+                secretKeyRef:
+                  {name: reconciler-credentials, key: GOOGLE_SHEETS_SA_JSON, optional: true}
             - name: CLEANING_SPREADSHEET_ID
               valueFrom:
-                secretKeyRef: {name: reconciler-credentials, key: CLEANING_SPREADSHEET_ID}
+                secretKeyRef:
+                  {name: reconciler-credentials, key: CLEANING_SPREADSHEET_ID, optional: true}
             # The SAME object the operator runs, mounted from the ConfigMap generated in
             # deploy/kustomization.yml. Its content-hashed name rolls this pod when the spec
             # changes.

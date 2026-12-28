@@ -116,9 +116,9 @@ The whole checklist, with the cleaning timesheet as the worked example:
 3. **If the agent acts for it:** a tools module and a line in `agent_tools/entrypoint.py`.
    *`agent_tools/cleaning_timesheet.py`.*
 4. **Its secrets:** keys in Doppler (`kafka-aiven-credentials/reconciler`). The operator gets
-   them by `envFrom` with no manifest change; the tools pod gets **one `secretKeyRef` line
-   each** in `deploy/operator/agent-tools.yml`, because it is the one pod the internet can
-   reach. *`GOOGLE_SHEETS_SA_JSON`, `CLEANING_SPREADSHEET_ID`.*
+   them by `envFrom` with no manifest change; the tools pod gets **one `secretKeyRef`
+   each, `optional: true`,** in `deploy/operator/agent-tools.yml` — by name because it is the
+   one pod the internet can reach, optional so a missing key cannot stop the other services. *`GOOGLE_SHEETS_SA_JSON`, `CLEANING_SPREADSHEET_ID`.*
 5. **If it asks the owner something:** one route entry with its prompt in `infra-automation`'s
    `hermes_webhook_routes`, and one AWX run. This is the only step outside this repo.
    *The `cleaning-hours` route.*

@@ -537,14 +537,25 @@ def test_secrets_by_key_one_line_each_and_no_env_from():
     assert "envFrom" not in CONTAINER
     secrets = {name: e["valueFrom"]["secretKeyRef"] for name, e in ENV.items()
                if "valueFrom" in e}
-    assert secrets == {
-        name: {"name": "reconciler-credentials", "key": name}
+    assert {name: (ref["name"], ref["key"]) for name, ref in secrets.items()} == {
+        name: ("reconciler-credentials", name)
         for name in ("GOOGLE_SHEETS_SA_JSON", "CLEANING_SPREADSHEET_ID", "AGENT_TOOLS_TOKEN")}
     # The names the manifest sets are the names the code reads.
     from reconciler.adapters import sheets
     assert {sheets.ENV_KEY, sheets.ENV_SPREADSHEET, agent_server.ENV_TOKEN} == set(secrets)
     # And no secret is ever written into the manifest itself.
     assert all("value" not in ENV[name] for name in secrets)
+
+
+def test_only_the_token_can_stop_the_pod_starting():
+    """A `secretKeyRef` to a key the Secret lacks is CreateContainerConfigError: the container
+    never runs. So every TOOL secret is optional — its absence is that tool answering
+    "unavailable" — and the service's own token is not, because without it the server would
+    refuse to start anyway and a pod that says so plainly is better."""
+    secrets = {name: e["valueFrom"]["secretKeyRef"] for name, e in ENV.items()
+               if "valueFrom" in e}
+    assert "optional" not in secrets.pop(agent_server.ENV_TOKEN)
+    assert secrets and all(ref.get("optional") is True for ref in secrets.values())
 
 
 def test_the_pod_has_no_service_account_token():
@@ -622,5 +633,10 @@ def test_the_rendered_kustomization_mounts_the_object_at_the_path_the_env_names(
     # The mounted file IS the applied object.
     applied = next(d for d in rendered if d["kind"] == "CleaningTimesheet")
     assert yaml.safe_load(config["data"][path.name])["spec"] == applied["spec"]
+    # Optional survives rendering on the tool secrets, and is not on the token.
+    optional = {e["name"]: e["valueFrom"]["secretKeyRef"].get("optional", False)
+                for e in container["env"] if "valueFrom" in e}
+    assert optional == {"AGENT_TOOLS_TOKEN": False, "GOOGLE_SHEETS_SA_JSON": True,
+                        "CLEANING_SPREADSHEET_ID": True}
     # The image tag transformer reached this Deployment too.
     assert container["image"].startswith("ghcr.io/rodis/aware-reconciler:")
