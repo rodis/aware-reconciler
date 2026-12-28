@@ -1,0 +1,150 @@
+# CleaningTimesheet — hold a spreadsheet of worked hours to the calendar (task
+# `cleaning-hours-timesheet`).
+#
+# The spec is a RECONCILIATION POLICY, not a job and not a process: "every work day in the last
+# `backfillDays` has hours in the sheet". The controller reads the sheet on a timer and, for the
+# days that do not, tells the agent — which asks the owner and records the answer through its
+# own MCP tool. There is no resource per day and no cycle: a `processes/*.yml` for this would
+# mint ~108 cycles a year to carry one number each, and its monthly half ("every work day of
+# the month has an answer") is not expressible in a stage DAG at all.
+#
+# What is NOT here, on purpose: the spreadsheet id (this repo is public — it is the env var
+# CLEANING_SPREADSHEET_ID), a chat id or an allow-list (the agent owns the conversation), and a
+# recap address (the mail port's MAIL_TO is the owner).
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: cleaningtimesheets.aware.rods.me
+spec:
+  group: aware.rods.me
+  scope: Namespaced
+  names:
+    kind: CleaningTimesheet
+    plural: cleaningtimesheets
+    singular: cleaningtimesheet
+    shortNames: [cts]
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              required: [tabPattern, headers, summary]
+              properties:
+                tabPattern:
+                  type: string
+                  description: >-
+                    The name of the per-year tab, `{year}` replaced by the four-digit year of
+                    each date. A window that crosses New Year reads two tabs.
+                  minLength: 1
+                headers:
+                  type: object
+                  description: >-
+                    Header TEXT in the per-year tab. Columns are found by this text (case and
+                    surrounding space ignored), never by position.
+                  required: [date, hours]
+                  properties:
+                    date: {type: string, minLength: 1}
+                    hours: {type: string, minLength: 1}
+                summary:
+                  type: object
+                  description: >-
+                    The one-row-per-month table the recap quotes, as displayed. Nothing in it is
+                    ever written or recomputed.
+                  required: [tab, month, hours, amount]
+                  properties:
+                    tab:
+                      type: string
+                      description: May be the per-year tab itself; `{year}` is replaced the same way.
+                      minLength: 1
+                    month:
+                      type: string
+                      description: Header of the column that names the month.
+                      minLength: 1
+                    hours:
+                      type: string
+                      description: Header of the month-total column.
+                      minLength: 1
+                    amount:
+                      type: string
+                      description: Header of the amount-to-wire column.
+                      minLength: 1
+                    monthNames:
+                      type: array
+                      description: >-
+                        The twelve month names as the sheet writes them, January first. A month
+                        cell matches when it is a real date inside the month, this name
+                        (optionally followed by the year), or `YYYY-MM`. English when omitted.
+                      minItems: 12
+                      maxItems: 12
+                      items: {type: string, minLength: 1}
+                workDays:
+                  type: array
+                  minItems: 1
+                  maxItems: 7
+                  items:
+                    type: string
+                    enum: [Mon, Tue, Wed, Thu, Fri, Sat, Sun]
+                  default: [Mon, Tue]
+                askAfterHour:
+                  type: integer
+                  description: >-
+                    Local hour from which today counts as expected and an ask may go out. Asks
+                    are at most one per local day, and never before this hour.
+                  minimum: 0
+                  maximum: 23
+                  default: 18
+                timezone:
+                  type: string
+                  default: Europe/Zurich
+                backfillDays:
+                  type: integer
+                  description: >-
+                    How far back an unanswered day is still chased. Also how long a month's recap
+                    waits for its last days before going out and naming them.
+                  minimum: 1
+                  maximum: 92
+                  default: 14
+                agentRoute:
+                  type: string
+                  description: The agent's webhook route the ask is POSTed to.
+                  pattern: '^[a-z0-9][a-z0-9-]*$'
+                  default: cleaning-hours
+                dryRun:
+                  type: boolean
+                  # TRUE unless the object says otherwise: telling the agent, writing `_agent`
+                  # and mailing the recap must be asked for. Governs the controller only — the
+                  # agent's write tool has its own switch on the agent host.
+                  default: true
+            status:
+              type: object
+              # Written every pass, never read to decide.
+              properties:
+                phase:
+                  type: string
+                  enum: [InSync, Outstanding, Failed]
+                lastPass: {type: string, format: date-time}
+                window: {type: string}
+                # Counts, not just the difference: how many days the calendar asked for.
+                expected: {type: integer}
+                outstanding:
+                  type: array
+                  items: {type: string}
+                # Expected dates with no row in the sheet. Reported, never chased, never added.
+                missingRows:
+                  type: array
+                  items: {type: string}
+                lastAsked: {type: string, format: date-time}
+                recap: {type: string}
+                message: {type: string}
+      additionalPrinterColumns:
+        - {name: Phase, type: string, jsonPath: .status.phase}
+        - {name: Outstanding, type: string, jsonPath: .status.outstanding}
+        - {name: Status, type: string, jsonPath: .status.message}
+        - {name: Last, type: date, jsonPath: .status.lastPass}

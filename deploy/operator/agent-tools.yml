@@ -1,0 +1,136 @@
+# The agent-tools service: every tool the agent may call, served from one pod (owner,
+# 2026-12-27: the agent only talks; logic, keys and services live in the cluster — and
+# 2026-12-28: one service for every tool, so a new one costs no pod, hostname or token).
+# The agent host holds this URL and one token.
+#
+# THE ONE POD IN THIS NAMESPACE THE INTERNET CAN REACH, and everything below follows from that:
+#
+# - A separate Deployment, not a container in the operator pod: a crash or restart of either
+#   leaves the other running.
+# - Secrets by `secretKeyRef`, one line each, NOT `envFrom`. `reconciler-credentials` also holds
+#   the MySQL DSN and the relay token; this pod gets what its tools need and no more.
+#   ADDING A SERVICE'S TOOLS: one `secretKeyRef` per secret it reads, below, `optional: true`.
+# - No service-account token. The pod never talks to the Kubernetes API: a tool's config is the
+#   operator's own object, mounted as a file.
+# - Only `/mcp` is routed outside; `/healthz` is for the kubelet.
+#
+# The server refuses to START without AGENT_TOOLS_TOKEN (32+ characters), so a missing token is
+# a pod that does not come up — never an endpoint that comes up open. That is the ONLY secret
+# that stops it: a tool whose own secrets are absent still lists, and answers with an error.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aware-agent-tools
+  namespace: aware-reconciler
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: aware-agent-tools}
+  template:
+    metadata:
+      labels: {app: aware-agent-tools}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+      containers:
+        - name: agent-tools
+          image: ghcr.io/rodis/aware-reconciler
+          # `python -m`, not the `reconciler-agent-tools` console script: the image copies
+          # `src/` onto PYTHONPATH and never installs the project, so no console script exists
+          # in it. Same module, same `main`.
+          command:
+            - python
+            - -m
+            - reconciler.agent_tools.server
+            - --http
+            - 0.0.0.0:8080
+          ports:
+            - {name: http, containerPort: 8080}
+          # The process is up. Says nothing about any tool's backing service: a Sheets outage
+          # must not restart a pod that would answer "I could not reach the sheet" perfectly
+          # well, and whose other tools are fine.
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            initialDelaySeconds: 5
+            periodSeconds: 30
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+          env:
+            # The service's own.
+            - name: AGENT_TOOLS_TOKEN
+              valueFrom:
+                secretKeyRef: {name: reconciler-credentials, key: AGENT_TOOLS_TOKEN}
+            # The cleaning timesheet's. `optional: true` on every TOOL secret, and never on the
+            # token above: a key missing from the Secret must leave that service's tools
+            # answering "unavailable", not the whole pod in CreateContainerConfigError with
+            # every other service's tools gone.
+            - name: GOOGLE_SHEETS_SA_JSON
+              valueFrom:
+                secretKeyRef:
+                  {name: reconciler-credentials, key: GOOGLE_SHEETS_SA_JSON, optional: true}
+            - name: CLEANING_SPREADSHEET_ID
+              valueFrom:
+                secretKeyRef:
+                  {name: reconciler-credentials, key: CLEANING_SPREADSHEET_ID, optional: true}
+            # The SAME object the operator runs, mounted from the ConfigMap generated in
+            # deploy/kustomization.yml. Its content-hashed name rolls this pod when the spec
+            # changes.
+            - name: CLEANING_TIMESHEET_OBJECT
+              value: /etc/agent-tools/cleaning-timesheet/cleaningtimesheet-home.yml
+            - {name: PYTHONUNBUFFERED, value: "1"}
+          volumeMounts:
+            # One directory per service under /etc/agent-tools.
+            - name: cleaning-timesheet-object
+              mountPath: /etc/agent-tools/cleaning-timesheet
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 10m, memory: 64Mi}
+            limits: {cpu: 250m, memory: 192Mi}
+      volumes:
+        - name: cleaning-timesheet-object
+          configMap:
+            name: cleaningtimesheet-home
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: aware-agent-tools
+  namespace: aware-reconciler
+spec:
+  selector: {app: aware-agent-tools}
+  ports:
+    - {name: http, port: 80, targetPort: http}
+---
+# `*.prod.rods.me` is wildcard DNS, so this host needs no record. No IP allow-list, on purpose:
+# whether the ingress controller sees the real client address is unverified, and a wrong guess
+# refuses every call. The bearer token is the control; the service logs the address it sees.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: aware-agent-tools
+  namespace: aware-reconciler
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts: [agent-tools.prod.rods.me]
+      secretName: agent-tools-tls
+  rules:
+    - host: agent-tools.prod.rods.me
+      http:
+        paths:
+          # Exact: `/mcp` and nothing under or beside it. `/healthz` is not reachable outside.
+          - path: /mcp
+            pathType: Exact
+            backend:
+              service:
+                name: aware-agent-tools
+                port: {name: http}

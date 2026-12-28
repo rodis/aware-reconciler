@@ -33,9 +33,10 @@ from reconciler.adapters.trash import N8nTrashRelay
 from reconciler.actions.mailbox import ConsoleLabelRemover
 from reconciler.adapters.mysql import MysqlMilestones, MysqlTasks, MysqlWriter
 from reconciler.adapters.neon import NeonMilestones, NeonTasks
+from reconciler.adapters.sheets import ENV_KEY, ENV_SPREADSHEET, GoogleSheets
 from reconciler.core import Cycle, Milestone, MilestoneStore, Outcome, reconcile
 from reconciler.definition import GENESIS_STAGE, ProcessDefinition, load_definitions
-from reconciler import purge, schedule, tasks
+from reconciler import purge, schedule, tasks, timesheet
 from reconciler.tasks import TASK_INGEST_APP
 from reconciler.finder import SignalFinder
 from reconciler.recording import (
@@ -389,6 +390,53 @@ def purge_senders(*, senders: list[str], tz: str = "Europe/Zurich",
         max_per_run=max_per_run,
         dry_run=options.dry_run,
     )
+
+# --- cleaning hours ---------------------------------------------------------------------------
+#
+# A third job that is not a process: the calendar against a spreadsheet (see
+# `reconciler.timesheet`). The spreadsheet id is an env var and not a spec field because this
+# repo is public.
+
+def sheet_port() -> GoogleSheets | None:
+    """The spreadsheet, or None when `GOOGLE_SHEETS_SA_JSON` or `CLEANING_SPREADSHEET_ID` is
+    unset. A key that is set but unreadable is a `ConfigurationError` either way."""
+    try:
+        return GoogleSheets.from_env(os.environ)
+    except ValueError as exc:
+        raise ConfigurationError(str(exc)) from exc
+
+
+def cleaning_timesheet(spec: dict, *, name: str, options: RunOptions | None = None,
+                       now: datetime | None = None, sheet=None) -> timesheet.Plan:
+    """One `CleaningTimesheet` pass: read, and — unless dry-run — ask, then recap.
+
+    A dry run reads the sheet and performs nothing: no ask, no `_agent` write, no mail. With no
+    sheet configured a dry run still returns the calendar half (`observed=False`); with writes
+    on, a missing sheet, agent or mail transport is a `ConfigurationError` BEFORE anything is
+    sent, so a pass never asks and then finds it cannot record that it asked.
+    """
+    options = options or RunOptions()
+    parsed = timesheet.Spec.from_dict(spec, name=name)
+    now = now or datetime.now(UTC)
+    sheet = sheet or sheet_port()
+
+    if options.dry_run:
+        return timesheet.plan(now, parsed, sheet) if sheet else timesheet.calendar_only(now, parsed)
+
+    if sheet is None:
+        missing = [v for v in (ENV_KEY, ENV_SPREADSHEET) if not os.environ.get(v)]
+        raise ConfigurationError(f"{' and '.join(missing)} not set (use dryRun to preview)")
+    agent = agent_for(options)
+    if agent is None:
+        raise ConfigurationError("AGENT_WEBHOOK_URL is not set (use dryRun to preview)")
+    mailer = mailer_for(options)
+    if isinstance(mailer, ConsoleMailer):
+        # `mailer_for` falls back to printing when no transport is configured. Here that would
+        # record `recap_sent_at` for a mail that went to a pod's stdout.
+        raise ConfigurationError("no mail transport is configured (MAIL_RELAY_URL or SMTP_HOST)")
+    return timesheet.carry_out(timesheet.plan(now, parsed, sheet), parsed,
+                               sheet=sheet, agent=agent, mailer=mailer)
+
 
 # --- sequence -------------------------------------------------------------------------------
 

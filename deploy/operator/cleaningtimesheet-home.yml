@@ -1,0 +1,39 @@
+# The cleaning hours: Mondays and most Tuesdays, asked about on Telegram by the agent, recorded
+# in the per-year spreadsheet, recapped by mail on the 1st.
+#
+# READ TWICE, by two programs: the operator (as this object, from the cluster) and the timesheet
+# MCP service (as this FILE, mounted from a generated ConfigMap — CLEANING_TIMESHEET_OBJECT).
+# One authored copy of the work days, the zone and the header names, so the controller that asks
+# and the tool that records cannot disagree about which days are expected.
+#
+# PLACEHOLDERS: `tabPattern`'s default aside, every `REPLACE-ME` below is owed by the owner —
+# the exact header texts as typed in the sheet. Until they are real, every pass is `Failed`
+# naming the header it could not find, which is the intended reading of a placeholder.
+#
+# The spreadsheet id is NOT here: this repo is public. It is CLEANING_SPREADSHEET_ID.
+#
+# `dryRun: true`: reads the sheet and reports what it would ask; tells nobody, writes nothing.
+apiVersion: aware.rods.me/v1
+kind: CleaningTimesheet
+metadata:
+  name: home
+  namespace: aware-reconciler
+  annotations:
+    # The CRD and this object can arrive in the same sync; see tasksweep-aware-todo.yml.
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+spec:
+  tabPattern: "{year}"
+  headers:
+    date: "REPLACE-ME date header"
+    hours: "REPLACE-ME hours header"
+  summary:
+    tab: "{year}"
+    month: "REPLACE-ME month header"
+    hours: "REPLACE-ME month total header"
+    amount: "REPLACE-ME amount to wire header"
+  workDays: [Mon, Tue]
+  askAfterHour: 18
+  timezone: Europe/Zurich
+  backfillDays: 14
+  agentRoute: cleaning-hours
+  dryRun: true

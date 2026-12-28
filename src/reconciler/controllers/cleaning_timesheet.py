@@ -1,0 +1,122 @@
+"""`CleaningTimesheet` — hold a spreadsheet to the calendar, and ask about the gaps.
+
+Read `deploy/crds/cleaningtimesheet.yml` and `reconciler/timesheet.py` first. This module is only
+the driver, and the same two rules as the other controllers hold:
+
+- **Writes follow `spec.dryRun`, and a missing field means dry-run.** An object that does not say
+  `dryRun: false` reads the sheet and reports; it never tells the agent, never writes `_agent`,
+  never mails. (`dryRun` governs THIS controller only. Whether the agent can write the hours
+  cell is the MCP tool's own flag, on the agent host.)
+- **It never reads `.status` to decide.** What is outstanding is a pure function of the clock
+  and the sheet, and the two things worth remembering — asked today, recap sent — are in the
+  sheet's `_agent` tab, not here.
+
+**Order within a pass:** read, ask (then write `asked_at`), recap (then write `recap_sent_at`),
+status. A pass that fails part-way is a `Failed` status with a timestamp; whatever it did not
+record, the next pass does again.
+
+**Being asked about the same day three evenings running is the alarm.** A 2xx from the agent is
+"accepted", never "the owner knows", so nothing here waits on a reply: the day stays outstanding
+until its cell has a value.
+"""
+
+from __future__ import annotations
+
+import datetime
+import logging
+
+from reconciler import app, timesheet
+from reconciler.app import RunOptions
+
+log = logging.getLogger(__name__)
+
+GROUP, VERSION, PLURAL = "aware.rods.me", "v1", "cleaningtimesheets"
+INTERVAL_SECONDS = 600
+
+
+def plan(spec: dict, name: str) -> timesheet.Plan:
+    """One pass. Reads; asks and mails only when `spec.dryRun` is false."""
+    return app.cleaning_timesheet(
+        spec, name=name,
+        # `True` when absent, matching the CRD default: acting must be asked for explicitly.
+        options=RunOptions(dry_run=spec.get("dryRun", True)),
+    )
+
+
+def _now() -> str:
+    return datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")
+
+
+def _dates(days) -> list[str]:
+    return [d.isoformat() for d in days]
+
+
+def _recap(recap: timesheet.Recap | None, *, dry_run: bool) -> str | None:
+    if recap is None:
+        return None
+    if recap.state == timesheet.RECAP_SENT:
+        return f"{recap.month} sent {(recap.sent_at or '')[:10]}"
+    if recap.state == timesheet.RECAP_WAITING:
+        return f"{recap.month} waiting on {', '.join(_dates(recap.waiting_on))}"
+    return f"{recap.month} due" + (" (dry run, not sent)" if dry_run else "")
+
+
+def _status(result: timesheet.Plan, *, dry_run: bool = True) -> dict:
+    """Counts, not just the difference (the trip-wire 5 lesson): `expected` says how many days
+    the calendar asked for, so "0 outstanding of 4" and "0 outstanding of 0" read differently."""
+    status: dict = {
+        "lastPass": _now(),
+        "window": f"{result.window_start.isoformat()}..{result.today.isoformat()}",
+        "expected": len(result.expected),
+        "outstanding": _dates(result.outstanding),
+        "missingRows": _dates(result.missing_rows),
+        # None deletes the key on a merge patch, so a stale value never outlives its pass.
+        "lastAsked": (result.last_asked.astimezone(datetime.UTC).isoformat(timespec="seconds")
+                      if result.last_asked else None),
+        "recap": _recap(result.recap, dry_run=dry_run),
+    }
+    if not result.observed:
+        # A dry run with no sheet configured. Nothing was read, so nothing is claimed.
+        status["phase"] = "Failed"
+        status["message"] = (f"the sheet is not configured, nothing was read; the calendar "
+                             f"expects {len(result.expected)} day(s) (dry run)")
+        return status
+
+    parts = []
+    if result.outstanding:
+        parts.append(f"{len(result.outstanding)} of {len(result.expected)} outstanding")
+        if result.asked:
+            parts.append("asked")
+        elif result.ask:
+            parts.append("would ask")
+        else:
+            parts.append("already asked today" if result.asking else "asks after the hour")
+    else:
+        parts.append(f"all {len(result.expected)} expected day(s) have hours")
+    if result.missing_rows:
+        parts.append(f"{len(result.missing_rows)} with no row in the sheet")
+    if result.recap_sent:
+        parts.append(f"sent the {result.recap.month} recap")
+    status["phase"] = "Outstanding" if result.outstanding or result.missing_rows else "InSync"
+    status["message"] = "; ".join(parts) + (" (dry run, nothing written)" if dry_run else "")
+    return status
+
+
+def _failed(exc: Exception) -> dict:
+    return {"phase": "Failed", "lastPass": _now(), "message": str(exc)[:200]}
+
+
+def register() -> None:
+    """Attach the handler. Called by the operator entrypoint, never at import."""
+    import kopf                                  # lazy — see task_sweep's docstring
+
+    @kopf.timer(GROUP, VERSION, PLURAL, id="timesheet", interval=INTERVAL_SECONDS,
+                initial_delay=45)
+    def reconcile(spec, patch, name, **_):
+        try:
+            result = plan(spec, name)
+        except Exception as exc:                 # noqa: BLE001 — a failed pass is a status, not a crash
+            log.warning("timesheet %s failed: %s", name, exc)
+            patch.status.update(_failed(exc))
+            return
+        patch.status.update(_status(result, dry_run=spec.get("dryRun", True)))
