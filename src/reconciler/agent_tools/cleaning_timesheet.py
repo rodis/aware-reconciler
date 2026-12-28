@@ -15,13 +15,19 @@ never the reader.
 **It fails closed, and every refusal is an error the agent can relay — never a silent no-op.**
 One token opens every tool on the service, so what that token is worth here is exactly these
 four rules and no more: a number from 0 to 24 into an empty hours cell of an expected work day,
-and reading that window.
+at most 80 characters of plain text into that row's empty note cell, and reading that window.
 
 1. the date is not one the calendar expects (the same `timesheet.observe` the controller uses);
 2. the sheet has no row for that date — a row is NEVER appended;
 3. the cell already holds something, `0` included — the tool never overwrites, a correction is
    made by hand in the sheet;
 4. otherwise it writes that ONE cell, as a number, and says what it wrote.
+
+**An optional note rides with the hours** (`holiday`): one line, 80 characters at most,
+written `RAW` so text starting `=`, `+`, `-` or `@` stays text, into the same row's `note` cell
+in the same request — and only if that cell is empty. A note cell that already holds something
+is left alone: the hours are still recorded and the answer says the note was not. The hours
+rules above alone decide whether anything is written at all.
 
 **A date is required, so a guess cannot be recorded.** Working out which day an answer is about,
 and turning "3h30" or "she didn't come" into a number, is the agent's; the schema pins a
@@ -34,7 +40,8 @@ not a server that will not start, which would take every other service's tools d
 
 **Its configuration is `deploy/operator/cleaningtimesheet-home.yml`** — the same object the
 operator runs, mounted into the pod from a generated ConfigMap (`CLEANING_TIMESHEET_OBJECT`) —
-so there is one authored copy of the work days, the zone and the header names. It is read from
+so there is one authored copy of the work days, the zone and the start date. Which column is
+which is `timesheet_layout`, shared with the controller that creates the tab. It is read from
 a file and not from the Kubernetes API, which would put a ServiceAccount with RBAC on the one
 pod in the namespace the internet can reach. `spec.dryRun` is deliberately NOT read here: it
 governs the controller; whether the agent holds these tools at all is the agent host's own flag.
@@ -64,13 +71,17 @@ KIND = "CleaningTimesheet"
 
 DATE_PATTERN = r"^\d{4}-\d{2}-\d{2}$"
 MIN_HOURS, MAX_HOURS = 0, 24
+MAX_NOTE_LENGTH = 80
+NOTE_PATTERN = r"^[^\r\n]*$"
+# Everything `str.splitlines` breaks on: a note is one line in one cell.
+LINE_BREAKS = "\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
 
 GET_TOOL = {
     "name": "get_cleaning_timesheet",
     "description": (
         "Read the cleaning timesheet as it is in the spreadsheet right now: the window of days "
         "being tracked, which work days are expected, which still have no hours (outstanding), "
-        "and the hours already recorded. Call this whenever cleaning hours come up — before "
+        "the hours already recorded and any notes beside them. Call this whenever cleaning hours come up — before "
         "asking the owner, and again before recording — because you do not remember what was "
         "asked earlier and the owner may have typed hours into the sheet by hand. Never answer "
         "from memory."
@@ -84,12 +95,15 @@ RECORD_TOOL = {
         "Record the hours the cleaner worked on ONE day, into that day's cell in the "
         "spreadsheet. `date` is the day worked, YYYY-MM-DD, and must be one of the outstanding "
         "dates from get_cleaning_timesheet. `hours` is a number: 3.5 for three and a half hours, "
-        "0 if she did not come (0 is a real answer). Only record what the owner actually said. "
+        "0 if she did not come (0 is a real answer). `note` is optional: a few words the owner "
+        "gave about that day (for example 'holiday'), one line, at most 80 characters; leave it "
+        "out when the owner said nothing more. Only record what the owner actually said. "
         "If the answer does not say which day and more than one day is outstanding, ASK which "
         "day — never guess a date and never invent a number. The tool refuses a date that is "
         "not expected, a date with no row in the sheet, and a day that already has a value (it "
         "never overwrites: tell the owner to correct the sheet by hand). A refusal comes back as "
-        "an error; tell the owner what it said."
+        "an error; tell the owner what it said. If the answer says the note was not written, "
+        "tell the owner that too."
     ),
     "inputSchema": {
         "type": "object",
@@ -98,6 +112,8 @@ RECORD_TOOL = {
                      "description": "The day worked, YYYY-MM-DD."},
             "hours": {"type": "number", "minimum": MIN_HOURS, "maximum": MAX_HOURS,
                       "description": "Hours worked that day, 0 to 24. 0 means she did not come."},
+            "note": {"type": "string", "maxLength": MAX_NOTE_LENGTH, "pattern": NOTE_PATTERN,
+                     "description": "Optional. A short note for that day, one line."},
         },
         "required": ["date", "hours"],
         "additionalProperties": False,
@@ -132,12 +148,13 @@ class Timesheet:
             "expected": _dates(state.expected),
             "outstanding": _dates(state.outstanding),
             "recorded": {d.isoformat(): v for d, v in sorted(state.values.items())},
+            "notes": {d.isoformat(): n for d, n in sorted(state.notes.items())},
             "missing_rows": _dates(state.missing_rows),
             "note": ("outstanding = expected days with an empty hours cell. missing_rows = "
                      "expected days the sheet has no row for; those cannot be recorded here."),
         }
 
-    def record(self, date, hours) -> dict:
+    def record(self, date, hours, note=None) -> dict:
         if not isinstance(date, str) or not re.match(DATE_PATTERN, date):
             raise Refusal("date is required and must be YYYY-MM-DD")
         try:
@@ -150,6 +167,15 @@ class Timesheet:
             raise Refusal("hours must be a number, e.g. 3.5 — not text")
         if not MIN_HOURS <= hours <= MAX_HOURS:
             raise Refusal(f"hours must be between {MIN_HOURS} and {MAX_HOURS}, got {hours}")
+        if note is not None:
+            if not isinstance(note, str):
+                raise Refusal("note must be text")
+            if any(ch in note for ch in LINE_BREAKS):
+                raise Refusal("note must be one line, with no line breaks; nothing written")
+            note = note.strip()
+            if len(note) > MAX_NOTE_LENGTH:
+                raise Refusal(f"note must be at most {MAX_NOTE_LENGTH} characters, got "
+                              f"{len(note)}; nothing written")
 
         now = self._clock()
         expected = timesheet.expected(now, self._spec)
@@ -167,9 +193,21 @@ class Timesheet:
                           "overwrites — a correction is made by hand in the sheet. Nothing written")
 
         value = int(hours) if float(hours).is_integer() else float(hours)
-        self._sheet.write_cell(found.tab, found.row, found.col, value)
-        logger.info("recorded %s h for %s", value, date)
-        return {"recorded": {"date": date, "hours": value}}
+        answer: dict = {"recorded": {"date": date, "hours": value}}
+        if note and found.has_note:
+            # The hours rules decided the write; an occupied note cell only loses the note.
+            answer["note_not_written"] = (f"the note cell for {date} already has "
+                                          f"{str(found.note)!r}; it was left as it is")
+            note = None
+        if note:
+            # Both cells in ONE request, raw: text starting `=` stays text.
+            self._sheet.write_cells(found.tab, [(found.row, found.col, value),
+                                                (found.row, found.note_col, note)])
+            answer["recorded"]["note"] = note
+        else:
+            self._sheet.write_cell(found.tab, found.row, found.col, value)
+        logger.info("recorded %s h for %s%s", value, date, " with a note" if note else "")
+        return answer
 
 
 # --- configuration, resolved on call --------------------------------------------------------
@@ -222,9 +260,9 @@ def get_cleaning_timesheet(arguments: dict) -> dict:
 
 @register_tool(RECORD_TOOL["name"], RECORD_TOOL["description"], RECORD_TOOL["inputSchema"])
 def record_cleaning_hours(arguments: dict) -> dict:
-    extra = sorted(set(arguments) - {"date", "hours"})
+    extra = sorted(set(arguments) - {"date", "hours", "note"})
     if extra:
         raise Refusal(f"unknown argument(s): {', '.join(extra)}")
     if "hours" not in arguments:
         raise Refusal("hours is required")
-    return tools().record(arguments.get("date"), arguments["hours"])
+    return tools().record(arguments.get("date"), arguments["hours"], arguments.get("note"))

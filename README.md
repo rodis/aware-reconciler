@@ -148,7 +148,7 @@ for the modules that exist; a new module should arrive with the same.
   between calls.
 - **Import the rule; never a controller, never the reader** (`mcp_server.py`, which stays
   read-only by construction), never the server.
-- **If it needs the operator's object** (work days, header names), mount that object as a file —
+- **If it needs the operator's object** (work days, the start date), mount that object as a file —
   a `configMapGenerator` entry in `deploy/kustomization.yml` over the same YAML the operator
   applies — rather than reading the Kubernetes API. The pod has no service-account token.
 

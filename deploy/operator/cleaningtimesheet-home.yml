@@ -1,18 +1,20 @@
 # The cleaning hours: Mondays and most Tuesdays, asked about on Telegram by the agent, recorded
-# in the per-year spreadsheet, recapped by mail on the 1st.
+# in the spreadsheet's tab for the year, recapped by mail on the 1st.
 #
-# READ TWICE, by two programs: the operator (as this object, from the cluster) and the timesheet
-# MCP service (as this FILE, mounted from a generated ConfigMap — CLEANING_TIMESHEET_OBJECT).
-# One authored copy of the work days, the zone and the header names, so the controller that asks
-# and the tool that records cannot disagree about which days are expected.
+# READ TWICE, by two programs: the operator (as this object, from the cluster) and the
+# agent-tools service (as this FILE, mounted from a generated ConfigMap —
+# CLEANING_TIMESHEET_OBJECT). One authored copy of the work days, the zone and the start date,
+# so the controller that asks and the tool that records cannot disagree about which days are
+# expected.
 #
-# PLACEHOLDERS: `tabPattern`'s default aside, every `REPLACE-ME` below is owed by the owner —
-# the exact header texts as typed in the sheet. Until they are real, every pass is `Failed`
-# naming the header it could not find, which is the intended reading of a placeholder.
+# NO HEADER NAMES HERE. The controller creates the year's tab itself (and `_agent`), so which
+# column is which is a constant in the code that both writes and reads it:
+# src/reconciler/timesheet_layout.py. A tab that exists is never restructured.
 #
 # The spreadsheet id is NOT here: this repo is public. It is CLEANING_SPREADSHEET_ID.
 #
-# `dryRun: true`: reads the sheet and reports what it would ask; tells nobody, writes nothing.
+# `dryRun: true`: reads the sheet and reports what it would create and ask; creates no tab,
+# tells nobody, writes nothing.
 apiVersion: aware.rods.me/v1
 kind: CleaningTimesheet
 metadata:
@@ -22,15 +24,9 @@ metadata:
     # The CRD and this object can arrive in the same sync; see tasksweep-aware-todo.yml.
     argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
 spec:
+  # Nothing before this is expected, asked about or recapped, and no tab is made for it.
+  startDate: "2027-01-01"
   tabPattern: "{year}"
-  headers:
-    date: "REPLACE-ME date header"
-    hours: "REPLACE-ME hours header"
-  summary:
-    tab: "{year}"
-    month: "REPLACE-ME month header"
-    hours: "REPLACE-ME month total header"
-    amount: "REPLACE-ME amount to wire header"
   workDays: [Mon, Tue]
   askAfterHour: 18
   timezone: Europe/Zurich

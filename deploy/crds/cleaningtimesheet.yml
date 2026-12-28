@@ -35,55 +35,22 @@ spec:
           properties:
             spec:
               type: object
-              required: [tabPattern, headers, summary]
+              required: [startDate, tabPattern]
               properties:
+                startDate:
+                  type: string
+                  description: >-
+                    The first day the service covers, `YYYY-MM-DD`. Nothing before it is
+                    expected, asked about or recapped, and no tab is created for an earlier year.
+                  pattern: '^\d{4}-\d{2}-\d{2}$'
                 tabPattern:
                   type: string
                   description: >-
                     The name of the per-year tab, `{year}` replaced by the four-digit year of
-                    each date. A window that crosses New Year reads two tabs.
-                  minLength: 1
-                headers:
-                  type: object
-                  description: >-
-                    Header TEXT in the per-year tab. Columns are found by this text (case and
-                    surrounding space ignored), never by position.
-                  required: [date, hours]
-                  properties:
-                    date: {type: string, minLength: 1}
-                    hours: {type: string, minLength: 1}
-                summary:
-                  type: object
-                  description: >-
-                    The one-row-per-month table the recap quotes, as displayed. Nothing in it is
-                    ever written or recomputed.
-                  required: [tab, month, hours, amount]
-                  properties:
-                    tab:
-                      type: string
-                      description: May be the per-year tab itself; `{year}` is replaced the same way.
-                      minLength: 1
-                    month:
-                      type: string
-                      description: Header of the column that names the month.
-                      minLength: 1
-                    hours:
-                      type: string
-                      description: Header of the month-total column.
-                      minLength: 1
-                    amount:
-                      type: string
-                      description: Header of the amount-to-wire column.
-                      minLength: 1
-                    monthNames:
-                      type: array
-                      description: >-
-                        The twelve month names as the sheet writes them, January first. A month
-                        cell matches when it is a real date inside the month, this name
-                        (optionally followed by the year), or `YYYY-MM`. English when omitted.
-                      minItems: 12
-                      maxItems: 12
-                      items: {type: string, minLength: 1}
+                    each date. The controller CREATES a year's tab when it does not exist (and
+                    `_agent`), in the fixed layout of `timesheet_layout.py`, and never
+                    restructures one that does. A window that crosses New Year reads two tabs.
+                  pattern: '.*\{year\}.*'
                 workDays:
                   type: array
                   minItems: 1
@@ -118,8 +85,8 @@ spec:
                   default: cleaning-hours
                 dryRun:
                   type: boolean
-                  # TRUE unless the object says otherwise: telling the agent, writing `_agent`
-                  # and mailing the recap must be asked for. Governs the controller only — the
+                  # TRUE unless the object says otherwise: creating a tab, telling the agent,
+                  # writing `_agent` and mailing the recap must be asked for. Governs the controller only — the
                   # agent's write tool has its own switch on the agent host.
                   default: true
             status:
@@ -136,7 +103,8 @@ spec:
                 outstanding:
                   type: array
                   items: {type: string}
-                # Expected dates with no row in the sheet. Reported, never chased, never added.
+                # Expected dates with no row in the year's tab. Reported, never chased, and no
+                # row is ever added to a tab that exists.
                 missingRows:
                   type: array
                   items: {type: string}

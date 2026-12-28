@@ -1,19 +1,20 @@
-"""Shared fakes for the cleaning-timesheet tests: a spreadsheet that is a dict of grids."""
+"""Shared fakes for the cleaning-timesheet tests: a spreadsheet that is a dict of grids.
+
+Every figure in these tests is invented. Nothing here comes from a real spreadsheet.
+"""
 
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 from reconciler import timesheet
+from reconciler import timesheet_layout as layout
 
 ZURICH = ZoneInfo("Europe/Zurich")
 
+# `startDate` a year before the real object's, so the tests can use 2026 and 2027 dates freely.
 SPEC = {
+    "startDate": "2026-01-01",
     "tabPattern": "{year}",
-    "headers": {"date": "Data", "hours": "Ore"},
-    "summary": {"tab": "{year}", "month": "Mese", "hours": "Totale ore", "amount": "Da pagare",
-                "monthNames": ["Gennaio", "Febbraio", "Marzo", "Aprile", "Maggio", "Giugno",
-                               "Luglio", "Agosto", "Settembre", "Ottobre", "Novembre",
-                               "Dicembre"]},
     "workDays": ["Mon", "Tue"],
     "askAfterHour": 18,
     "timezone": "Europe/Zurich",
@@ -31,24 +32,41 @@ def zurich(y, m, d, hour=12, minute=0) -> datetime:
 
 
 def serial(day: date) -> int:
-    return (day - timesheet.SERIAL_EPOCH).days
+    return layout.serial(day)
 
 
 def d(text: str) -> date:
     return date.fromisoformat(text)
 
 
-def year_tab(hours: dict[str, object], summary: list[list] | None = None) -> list[list]:
-    """A per-year tab: a title row, the header row, one row per date; then the summary table.
+def year_tab(hours: dict[str, object], months: dict[int, tuple] | None = None, *,
+             notes: dict[str, str] | None = None, year: int | None = None,
+             total: tuple | None = (0, 0)) -> list[list]:
+    """A year tab in the real layout, as an unformatted read returns it.
 
-    The date column is B and hours is D, with a notes column between, so nothing passes by
-    assuming A and B.
+    Only the dates given get a row (the reader must not need the others). The months table is
+    always there: `months` is `{month: (total hours, rate, amount)}`, and a month not named
+    reads `(0, 10, 0)`. `total=None` leaves the `Total` row out.
     """
-    grid = [["Pulizie"], ["", "Data", "Note", "Ore"]]
-    for day, value in hours.items():
-        grid.append(["", serial(d(day)), "", value])
-    if summary is not None:
-        grid += [[], ["Mese", "Totale ore", "Da pagare"], *summary]
+    notes = notes or {}
+    if year is None:
+        year = d(next(iter(hours))).year if hours else 2026
+    grid = [[""] * len(layout.COLUMNS) for _ in range(max(len(hours), 13) + 1)]
+    grid[0] = list(layout.COLUMNS)
+    for index, (day, value) in enumerate(hours.items(), start=1):
+        grid[index][layout.DATE] = serial(d(day))
+        grid[index][layout.DAY] = d(day).strftime("%a")
+        grid[index][layout.HOURS] = value
+        grid[index][layout.NOTE] = notes.get(day, "")
+    for month in range(1, 13):
+        hours_total, rate, amount = (months or {}).get(month, (0, 10, 0))
+        grid[month][layout.MONTH] = serial(date(year, month, 1))
+        grid[month][layout.TOTAL_HOURS] = hours_total
+        grid[month][layout.RATE] = rate
+        grid[month][layout.AMOUNT] = amount
+    if total is not None:
+        grid[13][layout.MONTH] = layout.TOTAL_LABEL
+        grid[13][layout.TOTAL_HOURS], grid[13][layout.AMOUNT] = total
     return grid
 
 
@@ -59,14 +77,41 @@ def agent_tab(rows: dict[str, tuple[str, str]] | None = None) -> list[list]:
     return grid
 
 
-class FakeSheet:
-    """A `timesheet.Sheet`. Records every write, and applies none of them unless told to."""
+def computed(rows: list[list]) -> list[list]:
+    """What Sheets would hand back, unformatted, for rows written by `create_tab` — in a
+    spreadsheet that took every date and formula as meant."""
+    out = []
+    for row in rows:
+        read = []
+        for col, value in enumerate(row):
+            if isinstance(value, layout.DateValue):
+                read.append(serial(value.day))
+            elif isinstance(value, layout.Formula):
+                if col == layout.DAY:
+                    read.append(row[layout.DATE].day.strftime("%a"))
+                elif col == layout.RATE:
+                    read.append(out[-1][layout.RATE] if out else "")
+                else:
+                    read.append(0)
+            else:
+                read.append("" if value is None else value)
+        out.append(read)
+    return out
 
-    def __init__(self, tabs: dict[str, list[list]], formatted: dict[str, list[list]] | None = None):
+
+class FakeSheet:
+    """A `timesheet.Sheet`. Records every write and applies none of them — except a created
+    tab, which exists afterwards (reading it back is part of creating it)."""
+
+    def __init__(self, tabs: dict[str, list[list]], formatted: dict[str, list[list]] | None = None,
+                 read_back=computed):
         self.tabs = tabs
         self.formatted = formatted or {}
+        self.read_back = read_back
         self.written: list[tuple] = []
+        self.written_together: list[tuple] = []
         self.appended: list[tuple] = []
+        self.created: list[tuple] = []
         self.reads: list[tuple] = []
 
     def values(self, tab, *, formatted=False):
@@ -80,8 +125,21 @@ class FakeSheet:
     def write_cell(self, tab, row, col, value):
         self.written.append((tab, row, col, value))
 
+    def write_cells(self, tab, cells):
+        self.written_together.append((tab, list(cells)))
+
     def append_row(self, tab, values):
         self.appended.append((tab, list(values)))
+
+    def create_tab(self, tab, rows, *, header_rows=1):
+        if tab in self.tabs:
+            raise RuntimeError(f"a tab named {tab!r} already exists")
+        self.created.append((tab, rows))
+        self.tabs[tab] = self.read_back(rows)
+
+    @property
+    def untouched(self) -> bool:
+        return not (self.written or self.written_together or self.appended or self.created)
 
 
 class FakeAgent:

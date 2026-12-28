@@ -1,9 +1,9 @@
 """The cleaning-hours rule: the calendar, the sheet read by header, the ask and the recap.
 
 No kopf, no cluster, no network — the sheet is a dict of grids (`timesheet_fakes.FakeSheet`).
-The dates are real 2026 ones: 2026-12-21 is a Monday, 2026-11-30 is a Monday (a month that ENDS
-on a work day, which is the case the recap was moved to the 1st for), and Zurich's clocks change
-on 2026-03-29 and 2026-10-25.
+The dates are real calendar ones: 2026-12-21 is a Monday, 2026-11-30 is a Monday (a month that
+ENDS on a work day, which is the case the recap was moved to the 1st for), and Zurich's clocks
+change on 2026-03-29 and 2026-10-25. Every hour, rate and amount is invented.
 """
 
 from datetime import UTC, datetime
@@ -11,7 +11,9 @@ from datetime import UTC, datetime
 import pytest
 
 from reconciler import timesheet
+from reconciler import timesheet_layout as layout
 from timesheet_fakes import (
+    SPEC,
     FakeAgent,
     FakeMailer,
     FakeSheet,
@@ -26,12 +28,12 @@ from timesheet_fakes import (
 DEC = {"2026-12-14": 3, "2026-12-15": 3.5, "2026-12-21": "", "2026-12-22": ""}
 NOV = {"2026-11-02": 3, "2026-11-03": 3, "2026-11-09": 3, "2026-11-10": 0, "2026-11-16": 3,
        "2026-11-17": 3, "2026-11-23": 3, "2026-11-24": 3, "2026-11-30": 4}
-SUMMARY = [["Novembre", 25, 625], ["Dicembre", 6.5, 162.5]]
+MONTHS = {11: (25, 25, 625), 12: (6.5, 25, 162.5)}
 RECAP_DONE = {"2026-11": ("", "2026-12-01T09:10:00+01:00")}
 
 
-def sheet_2026(hours, agent=None, summary=SUMMARY):
-    return FakeSheet({"2026": year_tab(hours, summary), "_agent": agent_tab(agent)})
+def sheet_2026(hours, agent=None, months=MONTHS, **more):
+    return FakeSheet({"2026": year_tab(hours, months, **more), "_agent": agent_tab(agent)})
 
 
 # --- the calendar ---------------------------------------------------------------------------
@@ -79,11 +81,72 @@ def test_a_naive_clock_is_refused():
         timesheet.expected(datetime(2026, 12, 27, 12), spec())
 
 
-def test_a_spec_missing_a_header_or_naming_a_bad_day_is_refused():
-    with pytest.raises(ValueError, match="headers"):
-        timesheet.Spec.from_dict({"tabPattern": "{year}", "summary": {}}, name="home")
+def test_a_spec_must_say_when_it_starts_and_name_a_tab_per_year():
+    with pytest.raises(ValueError, match="startDate"):
+        timesheet.Spec.from_dict({"tabPattern": "{year}"}, name="home")
+    with pytest.raises(ValueError, match="startDate must be YYYY-MM-DD"):
+        spec(startDate="January 2027")
+    with pytest.raises(ValueError, match="tabPattern"):
+        timesheet.Spec.from_dict({"startDate": "2027-01-01"}, name="home")
+    # One tab for every year would have next January find "its" tab full of last year's dates.
+    with pytest.raises(ValueError, match=r"must contain \{year\}"):
+        spec(tabPattern="Hours")
     with pytest.raises(ValueError, match="workDays"):
         spec(workDays=["Monday"])
+    # YAML reads an unquoted date as a date; both spellings are the same spec.
+    assert spec(startDate=d("2027-01-01")).start_date == spec(startDate="2027-01-01").start_date
+
+
+def test_the_old_header_fields_are_gone_from_the_rule():
+    fields = set(timesheet.Spec.__dataclass_fields__)
+    assert fields == {"name", "start_date", "tab_pattern", "work_days", "ask_after_hour",
+                      "timezone", "backfill_days", "agent_route"}
+    assert not hasattr(timesheet, "ENGLISH_MONTHS") and not hasattr(timesheet, "summary_row")
+
+
+# --- nothing before startDate ---------------------------------------------------------------
+
+START_2027 = {"startDate": "2027-01-01"}
+
+
+def test_before_start_date_nothing_is_expected_and_the_sheet_is_not_touched():
+    sheet = FakeSheet({})
+    plan = timesheet.plan(zurich(2026, 12, 29, 19), spec(**START_2027), sheet)
+    assert plan.not_started and plan.expected == [] and plan.outstanding == []
+    assert plan.ask == [] and plan.recap is None and plan.create == {}
+    assert sheet.reads == [] and sheet.untouched
+
+
+def test_the_first_window_holds_no_day_before_start_date():
+    """Tuesday 2027-01-05, evening. The window reaches back to 2026-12-22, but December's
+    Mondays and Tuesdays are not the service's."""
+    plan_spec = spec(**START_2027)
+    assert timesheet.expected(zurich(2027, 1, 5, 19), plan_spec) == [d("2027-01-04"),
+                                                                    d("2027-01-05")]
+    assert timesheet.tab_years(zurich(2027, 1, 5, 19), plan_spec) == [2027]
+    sheet = FakeSheet({"2027": year_tab({"2027-01-04": 4, "2027-01-05": ""}),
+                       "_agent": agent_tab()})
+    plan = timesheet.plan(zurich(2027, 1, 5, 19), plan_spec, sheet)
+    assert plan.ask == [d("2027-01-05")]
+    # No December 2026 recap, and the 2026 tab is never asked for.
+    assert plan.recap is None
+    assert "2026" not in {tab for tab, _ in sheet.reads}
+
+
+def test_the_first_recap_is_the_first_month_of_the_service():
+    hours = {"2027-01-04": 3, "2027-01-05": 3, "2027-01-11": 3, "2027-01-12": 3,
+             "2027-01-18": 3, "2027-01-19": 3, "2027-01-25": 3, "2027-01-26": 3}
+    sheet = FakeSheet({"2027": year_tab(hours, {1: (24, 10, 240)}), "_agent": agent_tab()})
+    plan = timesheet.plan(zurich(2027, 2, 1, 9), spec(**START_2027), sheet)
+    assert plan.recap.month == "2027-01" and plan.recap.state == timesheet.RECAP_DUE
+
+
+def test_a_start_date_inside_a_month_recaps_only_the_days_from_it():
+    hours = {"2026-11-16": 3, "2026-11-17": 3, "2026-11-23": 3, "2026-11-24": 3, "2026-11-30": 4}
+    sheet = sheet_2026(hours)
+    plan = timesheet.plan(zurich(2026, 12, 1, 9), spec(startDate="2026-11-15"), sheet)
+    assert sorted(plan.recap.days) == [d(day) for day in hours]
+    assert plan.recap.no_row == [] and plan.recap.unanswered == []
 
 
 # --- reading by header ----------------------------------------------------------------------
@@ -96,15 +159,23 @@ def test_zero_is_an_answer_and_empty_is_outstanding():
     assert plan.missing_rows == []
 
 
-def test_a_hand_typed_note_in_the_hours_cell_counts_as_answered():
-    hours = {**DEC, "2026-12-21": "malata", "2026-12-22": 2}
+def test_text_typed_into_the_hours_cell_counts_as_answered():
+    hours = {**DEC, "2026-12-21": "sick", "2026-12-22": 2}
     plan = timesheet.plan(zurich(2026, 12, 27), spec(), sheet_2026(hours, RECAP_DONE))
     assert plan.outstanding == []
 
 
+def test_notes_are_read_beside_the_hours_and_do_not_answer_a_day():
+    notes = {"2026-12-15": "half day", "2026-12-22": "holiday"}
+    plan = timesheet.plan(zurich(2026, 12, 27), spec(), sheet_2026(DEC, RECAP_DONE, notes=notes))
+    assert plan.notes == {d("2026-12-15"): "half day", d("2026-12-22"): "holiday"}
+    # A note without hours is still an unanswered day.
+    assert d("2026-12-22") in plan.outstanding
+
+
 def test_a_moved_column_is_still_found_by_its_header():
-    # Hours moved to column A, date to column F, header row pushed down, different capitals.
-    grid = [[], [], ["ORE ", "", "", "", "", " data"]]
+    # Hours moved to column A, date to column F, different capitals and stray spaces.
+    grid = [["HOURS ", "", "", "note", "", " Date"]]
     for day, value in DEC.items():
         grid.append([value, "", "", "", "", serial(d(day))])
     sheet = FakeSheet({"2026": grid, "_agent": agent_tab(RECAP_DONE)})
@@ -113,32 +184,42 @@ def test_a_moved_column_is_still_found_by_its_header():
     assert plan.outstanding == [d("2026-12-21"), d("2026-12-22")]
 
 
-def test_a_missing_header_is_an_error_that_names_it():
-    grid = [["", "Data", "Note", "Hours"], ["", serial(d("2026-12-21")), "", 3]]
+def test_headers_are_looked_for_in_row_1_only():
+    grid = [["Cleaning"], ["date", "day", "hours", "note"], [serial(d("2026-12-21")), "", 3, ""]]
     sheet = FakeSheet({"2026": grid, "_agent": agent_tab()})
-    with pytest.raises(timesheet.SheetError, match=r"header 'Ore' not found in tab '2026'"):
+    with pytest.raises(timesheet.SheetError, match="not found in row 1 of tab '2026'"):
         timesheet.plan(zurich(2026, 12, 27), spec(), sheet)
 
 
-def test_a_header_that_appears_twice_in_its_row_is_refused_rather_than_guessed():
-    grid = [["Data", "Ore", "Ore"], [serial(d("2026-12-21")), 3, 4]]
+def test_a_missing_header_is_an_error_that_names_it():
+    grid = [["date", "day", "ore", "note"], [serial(d("2026-12-21")), "Mon", 3, ""]]
+    sheet = FakeSheet({"2026": grid, "_agent": agent_tab()})
+    with pytest.raises(timesheet.SheetError, match=r"header 'hours' not found in row 1 of "
+                                                   r"tab '2026'"):
+        timesheet.plan(zurich(2026, 12, 27), spec(), sheet)
+
+
+def test_total_hours_is_not_mistaken_for_hours():
+    grid = [["date", "day", "note", "", "month", "total hours"],
+            [serial(d("2026-12-21")), "Mon", "", "", serial(d("2026-12-01")), 3]]
+    sheet = FakeSheet({"2026": grid, "_agent": agent_tab()})
+    with pytest.raises(timesheet.SheetError, match="header 'hours' not found"):
+        timesheet.plan(zurich(2026, 12, 27), spec(), sheet)
+
+
+def test_a_header_that_appears_twice_is_refused_rather_than_guessed():
+    grid = [["date", "hours", "hours", "note"], [serial(d("2026-12-21")), 3, 4, ""]]
     sheet = FakeSheet({"2026": grid, "_agent": agent_tab()})
     with pytest.raises(timesheet.SheetError, match="appears 2 times"):
         timesheet.plan(zurich(2026, 12, 27), spec(), sheet)
 
 
-def test_a_missing_year_tab_is_an_error_that_names_the_tab():
-    sheet = FakeSheet({"_agent": agent_tab()})
-    with pytest.raises(timesheet.MissingTab, match="'2026'"):
-        timesheet.plan(zurich(2026, 12, 27), spec(), sheet)
-
-
-def test_a_missing_agent_tab_or_agent_header_is_an_error_too():
-    with pytest.raises(timesheet.MissingTab, match="'_agent'"):
-        timesheet.plan(zurich(2026, 12, 27), spec(), FakeSheet({"2026": year_tab(DEC)}))
+def test_a_broken_agent_tab_is_an_error_and_is_not_repaired():
     sheet = FakeSheet({"2026": year_tab(DEC), "_agent": [["key", "asked_at"]]})
-    with pytest.raises(timesheet.SheetError, match="'recap_sent_at' not found in tab '_agent'"):
+    with pytest.raises(timesheet.SheetError, match="'recap_sent_at' not found in row 1 of "
+                                                   "tab '_agent'"):
         timesheet.plan(zurich(2026, 12, 27), spec(), sheet)
+    assert sheet.untouched
 
 
 def test_an_expected_date_with_no_row_is_reported_and_not_chased():
@@ -149,8 +230,21 @@ def test_an_expected_date_with_no_row_is_reported_and_not_chased():
     assert plan.ask == [d("2026-12-21")]
 
 
+def test_a_hand_added_row_on_another_weekday_is_ignored_by_the_rule():
+    """Wednesday 2026-12-23, added by the owner with no hours yet. The sheet's own totals will
+    count it; the rule neither expects it nor asks about it."""
+    hours = {**DEC, "2026-12-21": 3, "2026-12-22": 3, "2026-12-23": ""}
+    plan = timesheet.plan(zurich(2026, 12, 27, 19), spec(), sheet_2026(hours, RECAP_DONE))
+    assert d("2026-12-23") not in plan.expected
+    assert plan.outstanding == [] and plan.ask == [] and plan.missing_rows == []
+    answered = sheet_2026({**hours, "2026-12-23": 2}, RECAP_DONE)
+    assert d("2026-12-23") not in timesheet.plan(zurich(2026, 12, 27, 19), spec(), answered).values
+
+
 def test_two_rows_for_one_date_are_refused():
-    grid = year_tab(DEC) + [["", serial(d("2026-12-21")), "", 5]]
+    hours = dict(DEC)
+    grid = year_tab(hours)
+    grid.append([serial(d("2026-12-21")), "Mon", 5, ""])
     sheet = FakeSheet({"2026": grid, "_agent": agent_tab()})
     with pytest.raises(timesheet.SheetError, match="2 rows for 2026-12-21"):
         timesheet.plan(zurich(2026, 12, 27), spec(), sheet)
@@ -158,8 +252,7 @@ def test_two_rows_for_one_date_are_refused():
 
 def test_a_window_spanning_new_year_reads_both_year_tabs():
     sheet = FakeSheet({
-        "2026": year_tab({"2026-12-22": 3, "2026-12-28": "", "2026-12-29": 3},
-                         [["Dicembre", 6, 150]]),
+        "2026": year_tab({"2026-12-22": 3, "2026-12-28": "", "2026-12-29": 3}),
         "2027": year_tab({"2027-01-04": 3, "2027-01-05": ""}),
         "_agent": agent_tab({"2026-12": ("", "2027-01-01T08:00:00+01:00")}),
     })
@@ -241,7 +334,7 @@ def test_a_failed_ask_writes_no_asked_at():
     with pytest.raises(RuntimeError, match="unreachable"):
         timesheet.carry_out(plan, spec(), sheet=sheet, agent=FakeAgent(fail=True),
                             mailer=FakeMailer())
-    assert sheet.written == [] and sheet.appended == [] and not plan.asked
+    assert sheet.untouched and not plan.asked
 
 
 def test_clearing_a_cell_makes_the_day_outstanding_again():
@@ -255,16 +348,21 @@ def test_planning_writes_nothing():
     sheet = sheet_2026({**NOV, **DEC})
     plan = timesheet.plan(zurich(2026, 12, 27, 19), spec(), sheet)
     assert plan.ask and plan.recap.state == timesheet.RECAP_DUE
-    assert sheet.written == [] and sheet.appended == []
+    assert sheet.untouched
 
 
 # --- the recap ------------------------------------------------------------------------------
 
-def formatted_2026(hours):
-    """What the owner sees: the summary row with its units and currency."""
-    shown = [[str(v) for v in row] for row in year_tab(hours, SUMMARY)]
-    shown[-2] = ["Novembre", "25,00", "CHF 625.00"]
-    return {"2026": shown}
+def shown(grid, cells):
+    """What the owner sees: `grid` as text, with the given `(row, col)` cells as displayed."""
+    out = [[str(v) for v in row] for row in grid]
+    for (row, col), text in cells.items():
+        out[row][col] = text
+    return out
+
+
+NOV_ROW, DEC_ROW, TOTAL_ROW = 11, 12, 13
+G, H, I = layout.TOTAL_HOURS, layout.RATE, layout.AMOUNT    # noqa: E741
 
 
 def test_a_month_ending_on_a_work_day_waits_for_that_days_answer():
@@ -279,20 +377,25 @@ def test_a_month_ending_on_a_work_day_waits_for_that_days_answer():
     assert mailer.sent == [] and sheet.appended == []
 
 
-def test_a_complete_month_is_recapped_once_quoting_the_summary_row_as_displayed():
-    sheet = FakeSheet({"2026": year_tab(NOV, SUMMARY), "_agent": agent_tab()},
-                      formatted=formatted_2026(NOV))
+def test_a_complete_month_is_recapped_once_quoting_its_row_as_displayed():
+    grid = year_tab(NOV, MONTHS)
+    sheet = FakeSheet({"2026": grid, "_agent": agent_tab()}, formatted={"2026": shown(grid, {
+        (NOV_ROW, G): "25.00", (NOV_ROW, H): "CHF 25.00", (NOV_ROW, I): "CHF 625.00"})})
     mailer = FakeMailer()
     plan = timesheet.plan(zurich(2026, 12, 1, 9), spec(), sheet)
     assert plan.recap.state == timesheet.RECAP_DUE
     timesheet.carry_out(plan, spec(), sheet=sheet, agent=FakeAgent(), mailer=mailer)
 
     (mail,) = mailer.sent
-    # As displayed — comma decimal, currency and all. Nothing recomputed.
-    assert "25,00" in mail["text"] and "CHF 625.00" in mail["text"]
+    # As displayed — decimals, currency and all. Nothing recomputed.
+    assert "Total hours: 25.00" in mail["text"]
+    assert "Rate:        CHF 25.00" in mail["text"]
+    assert "To wire:     CHF 625.00" in mail["text"]
     assert "CHF 625.00" in mail["subject"] and "2026-11" in mail["subject"]
     assert "2026-11-10  0" in mail["text"]
     assert "Never answered" not in mail["text"]
+    # November is not December: no year figures.
+    assert "The year" not in mail["text"] and plan.recap.year is None
     # Recorded after the send, on the month's own row.
     assert sheet.appended == [("_agent", ["2026-11", "", "2026-12-01T09:00:00+01:00"])]
     assert plan.recap_sent and plan.recap.state == timesheet.RECAP_SENT
@@ -343,42 +446,245 @@ def test_the_ask_is_recorded_before_the_recap_is_attempted():
     assert [row[0] for _, row in sheet.appended] == ["2026-12-21", "2026-12-22"]
 
 
-def test_the_summary_row_is_found_by_a_real_date_or_by_name_and_refused_when_ambiguous():
-    hours = dict(NOV)
-    by_date = sheet_2026(hours, summary=[[serial(d("2026-11-01")), 25, 625]])
-    assert timesheet.plan(zurich(2026, 12, 1, 9), spec(), by_date).recap.hours == "25"
-
-    by_key = sheet_2026(hours, summary=[["2026-11", 25, 625]])
-    assert timesheet.plan(zurich(2026, 12, 1, 9), spec(), by_key).recap.amount == "625"
-
-    absent = sheet_2026(hours, summary=[["Ottobre", 25, 625]])
-    with pytest.raises(timesheet.SheetError, match="no summary row for 2026-11"):
-        timesheet.plan(zurich(2026, 12, 1, 9), spec(), absent)
-
-    twice = sheet_2026(hours, summary=[["Novembre", 25, 625], ["novembre 2026", 1, 2]])
-    with pytest.raises(timesheet.SheetError, match="2 summary rows match 2026-11"):
-        timesheet.plan(zurich(2026, 12, 1, 9), spec(), twice)
-
-    blank = sheet_2026(hours, summary=[["Novembre", 25, ""]])
-    with pytest.raises(timesheet.SheetError, match="empty 'Da pagare' cell"):
-        timesheet.plan(zurich(2026, 12, 1, 9), spec(), blank)
+def test_a_month_row_is_one_whose_month_cell_is_a_date_so_total_is_never_one():
+    grid = year_tab(NOV, MONTHS, total=(31.5, 787.5))
+    cols = timesheet.header_row(grid, layout.MONTH_HEADERS, "2026")
+    rows = timesheet.month_rows(grid, cols)
+    assert sorted(rows) == [(2026, m) for m in range(1, 13)]
+    assert TOTAL_ROW not in [r for at in rows.values() for r in at]
+    assert timesheet.total_row(grid, cols) == TOTAL_ROW
+    # The recap for November quotes November's row, not the totals under it.
+    plan = timesheet.plan(zurich(2026, 12, 1, 9), spec(), FakeSheet({"2026": grid,
+                                                                     "_agent": agent_tab()}))
+    assert (plan.recap.hours, plan.recap.rate, plan.recap.amount) == ("25", "25", "625")
 
 
-def test_a_missing_summary_header_is_an_error_that_names_it():
-    grid = year_tab(NOV) + [[], ["Mese", "Totale ore", "Importo"], ["Novembre", 25, 625]]
+def test_the_month_row_is_found_wherever_it_is_and_refused_when_absent_or_doubled():
+    grid = year_tab(NOV, MONTHS)
+    grid[NOV_ROW], grid[3] = grid[3], grid[NOV_ROW]        # the owner re-sorted the table
+    for row in (3, NOV_ROW):                                # (only the months half moved)
+        grid[row][:4], grid[14 - row][:4] = grid[14 - row][:4], grid[row][:4]
+    moved = FakeSheet({"2026": grid, "_agent": agent_tab()})
+    assert timesheet.plan(zurich(2026, 12, 1, 9), spec(), moved).recap.amount == "625"
+
+    absent = year_tab(NOV, MONTHS)
+    absent[NOV_ROW][layout.MONTH] = "November"              # text, not a date
+    with pytest.raises(timesheet.SheetError, match="no row for 2026-11 under 'month'"):
+        timesheet.plan(zurich(2026, 12, 1, 9), spec(),
+                       FakeSheet({"2026": absent, "_agent": agent_tab()}))
+
+    twice = year_tab(NOV, MONTHS)
+    twice[10][layout.MONTH] = serial(d("2026-11-15"))
+    with pytest.raises(timesheet.SheetError, match="2 rows for 2026-11"):
+        timesheet.plan(zurich(2026, 12, 1, 9), spec(),
+                       FakeSheet({"2026": twice, "_agent": agent_tab()}))
+
+
+def test_a_missing_months_header_is_an_error_that_names_it():
+    grid = year_tab(NOV, MONTHS)
+    grid[0][layout.AMOUNT] = "to pay"
     sheet = FakeSheet({"2026": grid, "_agent": agent_tab()})
-    with pytest.raises(timesheet.SheetError, match="header 'Da pagare' not found"):
+    with pytest.raises(timesheet.SheetError, match="header 'amount' not found in row 1"):
         timesheet.plan(zurich(2026, 12, 1, 9), spec(), sheet)
 
 
-def test_january_recaps_december_from_last_years_tab():
-    sheet = FakeSheet({
-        "2026": year_tab({"2026-12-07": 3, "2026-12-08": 3, "2026-12-14": 3, "2026-12-15": 3,
-                          "2026-12-21": 3, "2026-12-22": 3, "2026-12-28": 3, "2026-12-29": 3},
-                         [["Dicembre", 24, 600]]),
-        "2027": year_tab({}),
-        "_agent": agent_tab(),
-    })
-    plan = timesheet.plan(zurich(2027, 1, 1, 9), spec(), sheet)
+@pytest.mark.parametrize("rate", ["", "  ", 0, None])
+def test_an_empty_rate_blocks_the_recap_and_nothing_is_mailed(rate):
+    sheet = sheet_2026({**NOV, **DEC}, months={11: (25, rate, 0)})
+    agent, mailer = FakeAgent(), FakeMailer()
+    plan = timesheet.plan(zurich(2026, 12, 27, 19), spec(), sheet)
+    assert plan.recap.state == timesheet.RECAP_BLOCKED
+    assert "the rate for 2026-11 is empty in tab '2026'" in plan.recap.problem
+    assert "row 12" in plan.recap.problem
+    # The ask is not held up by it; the mail does not go, and is not recorded as gone.
+    timesheet.carry_out(plan, spec(), sheet=sheet, agent=agent, mailer=mailer)
+    assert len(agent.calls) == 1 and mailer.sent == []
+    assert [row[0] for _, row in sheet.appended] == ["2026-12-21", "2026-12-22"]
+    assert plan.recap.state == timesheet.RECAP_BLOCKED and not plan.recap_sent
+
+
+def test_a_recap_still_waiting_on_days_does_not_look_at_the_rate():
+    sheet = sheet_2026({**NOV, "2026-11-30": ""}, months={11: (21, "", 0)})
+    assert timesheet.plan(zurich(2026, 12, 1, 9), spec(), sheet).recap.state == "waiting"
+
+
+DEC_FULL = {"2026-12-07": 3, "2026-12-08": 3, "2026-12-14": 3, "2026-12-15": 3,
+            "2026-12-21": 3, "2026-12-22": 3, "2026-12-28": 3, "2026-12-29": 3}
+
+
+def test_decembers_recap_carries_the_year_figures_from_the_total_row():
+    grid = year_tab(DEC_FULL, {12: (24, 25, 600)}, total=(180, 4500))
+    sheet = FakeSheet({"2026": grid, "2027": year_tab({}, year=2027), "_agent": agent_tab()},
+                      formatted={"2026": shown(grid, {
+                          (DEC_ROW, I): "CHF 600.00", (TOTAL_ROW, G): "180.00",
+                          (TOTAL_ROW, I): "CHF 4,500.00"})})
+    mailer = FakeMailer()
+    plan = timesheet.plan(zurich(2027, 1, 13, 9), spec(), sheet)
     assert plan.recap.month == "2026-12" and plan.recap.state == timesheet.RECAP_DUE
-    assert plan.recap.hours == "24"
+    assert (plan.recap.year, plan.recap.year_hours, plan.recap.year_amount) == (
+        2026, "180.00", "CHF 4,500.00")
+    timesheet.carry_out(plan, spec(), sheet=sheet, agent=FakeAgent(), mailer=mailer)
+    text = mailer.sent[0]["text"]
+    assert "To wire:     CHF 600.00" in text
+    assert "The year 2026" in text and "Total hours: 180.00" in text
+    assert "Total paid:  CHF 4,500.00" in text
+
+
+def test_december_without_its_total_row_fails_naming_it():
+    grid = year_tab(DEC_FULL, {12: (24, 25, 600)}, total=None)
+    sheet = FakeSheet({"2026": grid, "2027": year_tab({}, year=2027), "_agent": agent_tab()})
+    with pytest.raises(timesheet.SheetError, match="no single 'Total' row under 'month'"):
+        timesheet.plan(zurich(2027, 1, 13, 9), spec(), sheet)
+
+
+def test_january_recaps_december_from_last_years_tab():
+    sheet = FakeSheet({"2026": year_tab(DEC_FULL, {12: (24, 25, 600)}),
+                       "2027": year_tab({}, year=2027), "_agent": agent_tab()})
+    plan = timesheet.plan(zurich(2027, 1, 13, 9), spec(), sheet)
+    assert plan.recap.month == "2026-12" and plan.recap.hours == "24"
+
+
+# --- a tab that does not exist --------------------------------------------------------------
+
+def test_a_plan_says_which_tabs_must_be_created_and_shows_them_as_they_would_read():
+    sheet = FakeSheet({})
+    plan = timesheet.plan(zurich(2027, 1, 5, 19), spec(**START_2027), sheet)
+    assert plan.create == {"2027": 2027, "_agent": None}
+    # As the new tab would read: both days there, neither answered.
+    assert plan.expected == plan.outstanding == [d("2027-01-04"), d("2027-01-05")]
+    assert plan.missing_rows == [] and plan.ask == plan.outstanding
+    assert sheet.untouched                               # planning created nothing
+
+
+def test_only_the_missing_tab_is_named():
+    sheet = FakeSheet({"_agent": agent_tab()})
+    assert timesheet.plan(zurich(2027, 1, 5, 19), spec(**START_2027), sheet).create == {
+        "2027": 2027}
+    sheet = FakeSheet({"2027": year_tab({"2027-01-04": 3, "2027-01-05": 3})})
+    assert timesheet.plan(zurich(2027, 1, 5, 19), spec(**START_2027), sheet).create == {
+        "_agent": None}
+
+
+def test_a_plan_with_tabs_to_create_cannot_be_carried_out():
+    sheet, agent = FakeSheet({}), FakeAgent()
+    plan = timesheet.plan(zurich(2027, 1, 5, 19), spec(**START_2027), sheet)
+    with pytest.raises(RuntimeError, match="do not exist"):
+        timesheet.carry_out(plan, spec(**START_2027), sheet=sheet, agent=agent,
+                            mailer=FakeMailer())
+    assert agent.calls == [] and sheet.untouched
+
+
+def test_a_new_years_tab_is_wanted_from_the_first_of_january():
+    sheet = FakeSheet({"2027": year_tab({"2027-12-27": 3, "2027-12-28": 3}), "_agent": agent_tab(
+        {"2027-11": ("", "2027-12-01T09:00:00+01:00")})})
+    eve = timesheet.plan(zurich(2027, 12, 31, 19), spec(**START_2027), sheet)
+    assert eve.create == {}
+    new_year = timesheet.plan(zurich(2028, 1, 1, 9), spec(**START_2027), sheet)
+    assert new_year.create == {"2028": 2028}
+
+
+def test_a_recap_whose_tab_does_not_exist_is_reported_not_guessed():
+    """A dry run in February with no 2027 tab yet: January cannot be quoted from a tab that is
+    only imagined."""
+    plan = timesheet.plan(zurich(2027, 2, 2, 19), spec(**START_2027), FakeSheet({}))
+    assert plan.recap.state == timesheet.RECAP_NO_TAB
+    assert "'2027' does not exist yet" in plan.recap.problem
+    assert plan.outstanding                                # the days are still shown
+
+
+def test_creating_makes_each_missing_tab_in_one_call_and_reads_it_back():
+    sheet = FakeSheet({})
+    start = spec(**START_2027)
+    plan = timesheet.plan(zurich(2027, 1, 5, 19), start, sheet)
+    before = len(sheet.reads)
+    assert timesheet.create_tabs(plan, start, sheet) == ["2027", "_agent"]
+
+    assert [tab for tab, _ in sheet.created] == ["2027", "_agent"]      # one call per tab
+    assert sheet.created[0][1] == layout.year_tab(2027, start.work_days)
+    assert sheet.created[1][1] == [["key", "asked_at", "recap_sent_at"]]
+    # Nothing else was written, and each tab was read back once.
+    assert sheet.written == [] and sheet.written_together == [] and sheet.appended == []
+    assert sheet.reads[before:] == [("2027", False), ("_agent", False)]
+
+    after = timesheet.plan(zurich(2027, 1, 5, 19), start, sheet)
+    assert after.create == {} and after.outstanding == [d("2027-01-04"), d("2027-01-05")]
+
+
+def test_a_tab_that_does_not_read_back_as_written_fails_the_pass_and_says_how():
+    """A spreadsheet that kept the dates as text: found at once, not on the first ask."""
+    def as_text(rows):
+        return [[v.day.isoformat() if isinstance(v, layout.DateValue) else ""
+                 if v is None or isinstance(v, layout.Formula) else v for v in row]
+                for row in rows]
+
+    sheet = FakeSheet({"_agent": agent_tab()}, read_back=as_text)
+    start = spec(**START_2027)
+    plan = timesheet.plan(zurich(2027, 1, 5, 19), start, sheet)
+    with pytest.raises(timesheet.SheetError) as caught:
+        timesheet.create_tabs(plan, start, sheet)
+    said = str(caught.value)
+    assert "tab '2027' was created but does not read back as written" in said
+    assert "`date` cell(s) did not come back as the date written" in said
+    assert "not repaired" in said and "delete the tab" in said
+    assert len(sheet.created) == 1                          # no second attempt
+
+
+def test_the_new_years_rate_is_carried_from_decembers_row():
+    months = {m: (0, 10, 0) for m in range(1, 13)} | {12: (24, 22.5, 540)}
+    sheet = FakeSheet({"2027": year_tab({"2027-12-27": 3, "2027-12-28": 3}, months),
+                       "_agent": agent_tab({"2027-11": ("", "x")})})
+    start = spec(**START_2027)
+    plan = timesheet.plan(zurich(2028, 1, 1, 9), start, sheet)
+    timesheet.create_tabs(plan, start, sheet)
+    (_, rows), = sheet.created
+    assert rows[1][layout.RATE] == 22.5
+    assert rows[2][layout.RATE] == layout.Formula("=H2")
+
+
+@pytest.mark.parametrize("previous", [
+    None,                                                   # no tab for last year
+    [["something", "else"]],                               # a tab, but not this layout
+    year_tab({"2027-12-27": 3}, {12: (24, "", 0)}),        # this layout, rate never typed
+    year_tab({"2027-12-27": 3}, {12: (24, "=IMPORT()", 0)}),   # text where a number belongs
+])
+def test_without_a_usable_rate_to_carry_the_cell_is_left_for_the_owner(previous):
+    tabs = {"_agent": agent_tab()}
+    if previous is not None:
+        tabs["2027"] = previous
+    start = spec(**START_2027)
+    sheet = FakeSheet(tabs)
+    timesheet.create_tabs(timesheet.Plan(
+        timesheet="home", now=zurich(2028, 1, 1), window_start=d("2027-12-18"),
+        today=d("2028-01-01"), expected=[], create={"2028": 2028}), start, sheet)
+    assert sheet.created[0][1][1][layout.RATE] is None
+
+
+def test_the_first_year_never_looks_for_a_tab_before_start_date():
+    sheet = FakeSheet({"2026": [["an", "old", "sheet"]]})
+    start = spec(**START_2027)
+    plan = timesheet.plan(zurich(2027, 1, 5, 19), start, sheet)
+    timesheet.create_tabs(plan, start, sheet)
+    assert "2026" not in {tab for tab, _ in sheet.reads}
+    assert sheet.tabs["2026"] == [["an", "old", "sheet"]]
+
+
+def test_an_existing_tab_is_never_touched_including_a_broken_one():
+    broken = [["Date", "Ore"], ["2027-01-04", 3]]
+    sheet = FakeSheet({"2027": [row[:] for row in broken], "_agent": agent_tab()})
+    start = spec(**START_2027)
+    with pytest.raises(timesheet.SheetError, match="header 'hours', 'note' not found"):
+        timesheet.plan(zurich(2027, 1, 5, 19), start, sheet)
+    assert sheet.untouched and sheet.tabs["2027"] == broken
+
+    # A healthy one: planned, acted on, and still no write to the year tab.
+    healthy = FakeSheet({"2027": year_tab({"2027-01-04": 3, "2027-01-05": ""}),
+                         "_agent": agent_tab()})
+    plan = timesheet.plan(zurich(2027, 1, 5, 19), start, healthy)
+    assert plan.create == {}
+    timesheet.carry_out(plan, start, sheet=healthy, agent=FakeAgent(), mailer=FakeMailer())
+    assert healthy.created == [] and healthy.written == [] and healthy.written_together == []
+    assert {tab for tab, _ in healthy.appended} == {"_agent"}
+
+
+def test_the_spec_fixture_is_not_the_real_objects_start():
+    assert SPEC["startDate"] < "2027-01-01"
