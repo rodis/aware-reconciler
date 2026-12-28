@@ -81,10 +81,15 @@ GET_TOOL = {
     "description": (
         "Read the cleaning timesheet as it is in the spreadsheet right now: the window of days "
         "being tracked, which work days are expected, which still have no hours (outstanding), "
-        "the hours already recorded and any notes beside them. Call this whenever cleaning hours come up — before "
-        "asking the owner, and again before recording — because you do not remember what was "
-        "asked earlier and the owner may have typed hours into the sheet by hand. Never answer "
-        "from memory."
+        "the hours already recorded and any notes beside them. "
+        "Call this FIRST whenever the owner mentions cleaning hours or the cleaner, or gives "
+        "hours for a day — even if nobody asked about it in this conversation. The question "
+        "about outstanding days may have been sent in another conversation that you cannot "
+        "see, so a message like 'she did 3 hours' can be the answer to it; and the owner may "
+        "have typed hours into the sheet by hand. You do not remember what was asked earlier: "
+        "the outstanding days here are the only record of what still needs an answer. Call it "
+        "before asking the owner anything and again before recording, then use "
+        "record_cleaning_hours. Never answer from memory."
     ),
     "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
 }
@@ -93,13 +98,15 @@ RECORD_TOOL = {
     "name": "record_cleaning_hours",
     "description": (
         "Record the hours the cleaner worked on ONE day, into that day's cell in the "
-        "spreadsheet. `date` is the day worked, YYYY-MM-DD, and must be one of the outstanding "
+        "spreadsheet. ALWAYS call get_cleaning_timesheet first, in this conversation, to see "
+        "which days are outstanding — also when the owner's message looks like the answer to a "
+        "question you do not remember asking: it may have been asked in another conversation. `date` is the day worked, YYYY-MM-DD, and must be one of the outstanding "
         "dates from get_cleaning_timesheet. `hours` is a number: 3.5 for three and a half hours, "
         "0 if she did not come (0 is a real answer). `note` is optional: a few words the owner "
         "gave about that day (for example 'holiday'), one line, at most 80 characters; leave it "
         "out when the owner said nothing more. Only record what the owner actually said. "
-        "If the answer does not say which day and more than one day is outstanding, ASK which "
-        "day — never guess a date and never invent a number. The tool refuses a date that is "
+        "If it is not clear which day the answer is about and more than one day is "
+        "outstanding, ASK which day — never guess a date and never invent a number. The tool refuses a date that is "
         "not expected, a date with no row in the sheet, and a day that already has a value (it "
         "never overwrites: tell the owner to correct the sheet by hand). A refusal comes back as "
         "an error; tell the owner what it said. If the answer says the note was not written, "

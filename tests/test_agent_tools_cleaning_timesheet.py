@@ -276,6 +276,43 @@ def test_the_tool_names_are_pinned():
                                                              "record_cleaning_hours"]
 
 
+def _said(tool) -> str:
+    return " ".join(tool["description"].split())
+
+
+def test_the_descriptions_alone_tell_a_session_that_never_saw_the_question_what_to_do():
+    """The question lands in General; the owner may answer in another topic, which is another
+    session with no memory of it. The descriptions are all that session is given, so the
+    phrases that carry the procedure are pinned: when to start, with which tool, and why."""
+    get, record = _said(GET_TOOL), _said(RECORD_TOOL)
+
+    # What sets it off: the three things the owner may say.
+    assert "Call this FIRST whenever the owner mentions cleaning hours or the cleaner, " \
+           "or gives hours for a day" in get
+    # Without having seen the question.
+    assert "even if nobody asked about it in this conversation" in get
+    assert "another conversation that you cannot see" in get
+    assert "You do not remember what was asked earlier" in get
+    assert "Never answer from memory" in get
+    # The order: read, then record.
+    assert "then use record_cleaning_hours" in get
+    assert "ALWAYS call get_cleaning_timesheet first" in record
+    assert "a question you do not remember asking" in record
+    assert "must be one of the outstanding dates from get_cleaning_timesheet" in record
+    # And never a guess.
+    assert "ASK which day" in record
+    assert "never guess a date and never invent a number" in record
+
+
+def test_each_description_names_the_other_tool_exactly_as_it_is_registered():
+    assert RECORD_TOOL["name"] in _said(GET_TOOL)
+    assert GET_TOOL["name"] in _said(RECORD_TOOL)
+    assert registry.DEFAULT.get(GET_TOOL["name"]).listing()["description"] \
+        == GET_TOOL["description"]
+    assert registry.DEFAULT.get(RECORD_TOOL["name"]).listing()["description"] \
+        == RECORD_TOOL["description"]
+
+
 def test_both_tools_are_registered_with_the_schemas_this_module_declares():
     for declared in (GET_TOOL, RECORD_TOOL):
         assert registry.DEFAULT.get(declared["name"]).listing() == declared
