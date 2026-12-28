@@ -304,6 +304,19 @@ def test_the_descriptions_alone_tell_a_session_that_never_saw_the_question_what_
     assert "never guess a date and never invent a number" in record
 
 
+def test_both_descriptions_keep_cleaning_hours_away_from_invoices_and_cycles():
+    """Found on the host: given cleaning hours, the agent called the invoice reader
+    (`list_cycles`) and offered to put the hours on an invoice."""
+    get, record = _said(GET_TOOL), _said(RECORD_TOOL)
+    for said in (get, record):
+        assert "Cleaning hours have nothing to do with invoices or reconciler cycles" in said
+    assert "do not look for them with the cycle or invoice tools (list_cycles" in get
+    assert "never offer to put them on an invoice" in get
+    assert "These two tools are the only ones for cleaning hours" in get
+    assert "never onto an invoice" in record
+    assert "never through the cycle or invoice tools" in record
+
+
 def test_each_description_names_the_other_tool_exactly_as_it_is_registered():
     assert RECORD_TOOL["name"] in _said(GET_TOOL)
     assert GET_TOOL["name"] in _said(RECORD_TOOL)

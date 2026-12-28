@@ -89,7 +89,10 @@ GET_TOOL = {
         "have typed hours into the sheet by hand. You do not remember what was asked earlier: "
         "the outstanding days here are the only record of what still needs an answer. Call it "
         "before asking the owner anything and again before recording, then use "
-        "record_cleaning_hours. Never answer from memory."
+        "record_cleaning_hours. Never answer from memory. "
+        "Cleaning hours have nothing to do with invoices or reconciler cycles: do not look "
+        "for them with the cycle or invoice tools (list_cycles and the like), and never offer "
+        "to put them on an invoice. These two tools are the only ones for cleaning hours."
     ),
     "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
 }
@@ -110,7 +113,10 @@ RECORD_TOOL = {
         "not expected, a date with no row in the sheet, and a day that already has a value (it "
         "never overwrites: tell the owner to correct the sheet by hand). A refusal comes back as "
         "an error; tell the owner what it said. If the answer says the note was not written, "
-        "tell the owner that too."
+        "tell the owner that too. "
+        "Cleaning hours have nothing to do with invoices or reconciler cycles: they go into "
+        "the spreadsheet through this tool and nowhere else — never onto an invoice, and "
+        "never through the cycle or invoice tools."
     ),
     "inputSchema": {
         "type": "object",
