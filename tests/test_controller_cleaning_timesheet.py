@@ -501,38 +501,119 @@ def test_the_crd_and_the_rule_agree_on_the_defaults():
     assert set(crd["workDays"]["items"]["enum"]) == set(timesheet.WEEKDAYS)
 
 
-def test_the_home_object_as_it_is_deployed_goes_live_quietly(ports):
-    """`home` says `dryRun: false`. What the cluster then does with it, pass by pass, around
-    its `startDate` — the object itself, through the controller's own driver setting."""
+HOME_NOV = ["2026-11-02", "2026-11-03", "2026-11-09", "2026-11-10", "2026-11-16", "2026-11-17",
+            "2026-11-23", "2026-11-24", "2026-11-30"]
+HOME_DEC = ["2026-12-01", "2026-12-07", "2026-12-08", "2026-12-14", "2026-12-15", "2026-12-21",
+            "2026-12-22", "2026-12-28", "2026-12-29"]
+
+
+def _owner_types(book, hours, rate=None):
+    """The owner fills cells of the created 2026 tab; the sheet's formulas are stood in for."""
+    grid = book.tabs["2026"]
+    by_date = {row[layout.DATE]: row for row in grid[1:]}
+    for day, value in hours.items():
+        by_date[serial(d(day))][layout.HOURS] = value
+    for month in range(1, 13):
+        total = sum(row[layout.HOURS] for row in grid[1:]
+                    if isinstance(row[layout.HOURS], (int, float))
+                    and timesheet.to_date(row[layout.DATE]).month == month)
+        grid[month][layout.TOTAL_HOURS] = total
+        grid[month][layout.RATE] = "" if rate is None else rate
+        grid[month][layout.AMOUNT] = 0 if rate is None else total * rate
+    grid[13][layout.TOTAL_HOURS] = sum(grid[m][layout.TOTAL_HOURS] for m in range(1, 13))
+    grid[13][layout.AMOUNT] = sum(grid[m][layout.AMOUNT] for m in range(1, 13))
+
+
+def test_the_home_object_as_it_is_deployed_from_its_first_pass_to_new_year(ports):
+    """`home` says `dryRun: false` and starts on 2026-11-01, in the past: what the cluster does
+    with it, pass by pass — the object itself, through the controller's own driver setting."""
     agent, _ = ports
     spec, dry_run = OBJECT["spec"], OBJECT["spec"].get("dryRun", True)
-    assert dry_run is False
+    assert dry_run is False and spec["startDate"] == "2026-11-01"
 
-    # Any pass before 1 January, Zurich time: nothing. The sheet is not read, no tab is made.
+    # The first pass: the 2026 tab and `_agent` are created. The tab holds the whole year;
+    # nothing before startDate is ever expected. November is over and its days are past the
+    # backfill window, so its recap is due at once — and the rate is empty: Failed, naming it.
     book = FakeSheet({})
-    for now in (zurich(2026, 12, 29, 19), zurich(2026, 12, 31, 23, 50)):
-        plan = run(spec, book, dry_run=dry_run, now=now)
-        status = cleaning_timesheet._status(plan, dry_run=dry_run)
-        assert status["phase"] == "InSync" and status["expected"] == 0
-        assert status["message"] == "nothing is expected before startDate; the sheet was not read"
-    assert book.reads == [] and book.untouched and agent.calls == []
+    with pytest.raises(timesheet.SheetError, match="the rate for 2026-11 is empty") as failed:
+        run(spec, book, dry_run=dry_run, now=zurich(2026, 12, 29, 15))
+    assert [tab for tab, _ in book.created] == ["2026", "_agent"]
+    assert timesheet.to_date(book.tabs["2026"][1][layout.DATE]) == d("2026-01-05")
+    assert agent.calls == [] and cleaning_timesheet._failed(failed.value)["phase"] == "Failed"
 
-    # The first pass of 1 January (a Friday): the year's tab and `_agent` are created, and
-    # that is all — no work day has come yet, and no month of the service has ended.
+    # 18:00: the hours question names the work days of the last 14 days, and no others. It
+    # goes out although the pass is Failed. November and early December are never asked about.
+    with pytest.raises(timesheet.SheetError, match="^asked about 2026-12-15, "):
+        run(spec, book, dry_run=dry_run, now=zurich(2026, 12, 29, 18))
+    assert agent.calls == [("cleaning-hours", {
+        "event": "hours_outstanding", "timesheet": "home",
+        "dates": "2026-12-15, 2026-12-21, 2026-12-22, 2026-12-28, 2026-12-29", "count": 5})]
+    assert len(book.created) == 2
+    agent.calls.clear()
+
+    # Hours typed, rate still empty: nothing is sent. The rate is what releases the recap.
+    _owner_types(book, {day: 3 for day in HOME_NOV + HOME_DEC})
+    with pytest.raises(timesheet.SheetError, match="the rate for 2026-11 is empty"):
+        run(spec, book, dry_run=dry_run, now=zurich(2026, 12, 30, 20))
+    assert agent.calls == []
+
+    # The rate typed: November's recap goes in the next pass (it is past 09:00), once.
+    _owner_types(book, {}, rate=20)
+    plan = run(spec, book, dry_run=dry_run, now=zurich(2026, 12, 30, 20, 10))
+    ((route, body),) = agent.calls
+    assert route == "cleaning-pay-recap" and plan.recaps_sent == ["2026-11"]
+    assert (body["hours"], body["rate"], body["amount"], body["unanswered"]) == (
+        "27", "20", "540", "none")
+    # "Year so far" is the Total row as it is NOW: December's typed hours are already in it.
+    assert (body["year_hours"], body["year_amount"]) == ("54", "1080")
+    agent.calls.clear()
+
+    # New Year (the fake sheet keeps no appended row, so `_agent` is set as that pass left it,
+    # and November marked paid). The 2027 tab is created with December's rate carried over;
+    # at 09:00 December's recap goes out.
+    book.tabs["_agent"].append(["2026-11", "2026-12-30T20:20:00+01:00",
+                                "2026-12-30T20:10:00+01:00"])
+    book.tabs["2026"][11][layout.PAID] = serial(d("2026-12-31"))
     plan = run(spec, book, dry_run=dry_run, now=zurich(2027, 1, 1, 0, 5))
-    status = cleaning_timesheet._status(plan, dry_run=dry_run)
-    assert [tab for tab, _ in book.created] == ["2027", "_agent"]
-    assert status["phase"] == "InSync" and status["unpaid"] == [] and status["recap"] is None
-    assert status["message"] == "created tab '2027', '_agent'; all 0 expected day(s) have hours"
-    assert agent.calls == [] and book.appended == [] and book.written == []
+    assert plan.created == ["2027"] and book.created[-1][1][1][layout.RATE] == 20
+    assert agent.calls == []                                  # before payAfterHour
+    plan = run(spec, book, dry_run=dry_run, now=zurich(2027, 1, 1, 9))
+    assert [route for route, _ in agent.calls] == ["cleaning-pay-recap"]
+    assert plan.recaps_sent == ["2026-12"] and agent.calls[0][1]["hours"] == "27"
 
-    # Nothing is said until the first work day's evening: Monday the 4th, 18:00.
-    for now in (zurich(2027, 1, 3, 19), zurich(2027, 1, 4, 17, 50)):
-        run(spec, book, dry_run=dry_run, now=now)
-    assert agent.calls == [] and len(book.created) == 2
-    run(spec, book, dry_run=dry_run, now=zurich(2027, 1, 4, 18))
-    assert agent.calls == [("cleaning-hours", {"event": "hours_outstanding", "timesheet": "home",
-                                               "dates": "2027-01-04", "count": 1})]
+
+def test_typing_the_rate_before_the_hours_sends_novembers_recap_with_none():
+    """A trap of starting in the past, pinned so it is known: November's days are older than
+    `backfillDays`, so nothing waits for them. The moment the month has a rate its recap goes
+    out — once — with whatever hours are in the sheet. Hours first, rate last."""
+    spec = OBJECT["spec"]
+    book = FakeSheet({})
+    parsed = timesheet.Spec.from_dict(spec, name="home")
+    timesheet.create_tabs(timesheet.plan(zurich(2026, 12, 29, 15), parsed, book), parsed, book)
+    _owner_types(book, {}, rate=20)
+    plan = timesheet.plan(zurich(2026, 12, 30, 9), parsed, book)
+    (due,) = plan.recap_due
+    assert due.month == "2026-11" and due.body()["hours"] == "0" and due.body()["amount"] == "0"
+    assert due.body()["unanswered"] == ", ".join(HOME_NOV)
+
+
+def test_an_existing_2026_tab_in_another_layout_fails_every_pass_and_is_never_touched(ports):
+    agent, _ = ports
+    old = [["Data", "Ore", "Totale"], ["02/11/2026", 3, ""]]
+    book = FakeSheet({"2026": [row[:] for row in old]})
+    for now in (zurich(2026, 12, 29, 18), zurich(2027, 1, 1, 9)):
+        with pytest.raises(timesheet.SheetError,
+                           match="header 'date', 'hours', 'note' not found in row 1 of tab '2026'"):
+            run(OBJECT["spec"], book, dry_run=False, now=now)
+    # Nothing asked, nothing created — not even `_agent` — and the tab is as it was.
+    assert agent.calls == [] and book.untouched and book.tabs["2026"] == old
+
+    # Once the window has left 2026 the 2027 tab is made and the hours question goes out, but
+    # the two 2026 months can never be quoted: the pass stays Failed until the tab is renamed.
+    with pytest.raises(timesheet.SheetError, match="the 2026-11 recap was not sent"):
+        run(OBJECT["spec"], book, dry_run=False, now=zurich(2027, 1, 20, 18))
+    assert [tab for tab, _ in book.created] == ["2027", "_agent"] and book.tabs["2026"] == old
+    assert [route for route, _ in agent.calls] == ["cleaning-hours"]
 
 
 def test_the_home_object_acts_parses_and_names_no_spreadsheet():
@@ -545,7 +626,7 @@ def test_the_home_object_acts_parses_and_names_no_spreadsheet():
     timesheet.Spec.from_dict(OBJECT["spec"], name=OBJECT["metadata"]["name"])
     declared = set(SCHEMA["properties"]["spec"]["properties"])
     assert set(OBJECT["spec"]) <= declared
-    assert OBJECT["spec"]["startDate"] == "2027-01-01"
+    assert OBJECT["spec"]["startDate"] == "2026-11-01"
     # This repo is public: the id is an env var, and no field exists that could carry it.
     assert not any("spreadsheet" in key.lower() for key in declared)
 
