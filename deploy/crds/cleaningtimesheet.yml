@@ -13,6 +13,11 @@
 # a day until the month's `paid` cell has a value. All three are POSTs to the agent's webhook
 # routes. There is no mail.
 #
+# A topic lives forever; its agent session does not (task `agent-topic-context-binding`). When
+# an instance of the work is finished — the days asked about all have hours, the recapped
+# months are all paid — the controller posts one more fact, to that topic's reset route, and a
+# plugin on the agent host resets the topic's session. Nothing appears in the topic.
+#
 # What is NOT here, on purpose: the spreadsheet id (this repo is public — it is the env var
 # CLEANING_SPREADSHEET_ID), and a chat id, a topic id or an allow-list (the agent host owns
 # where a route delivers).
@@ -116,11 +121,27 @@ spec:
                       description: '"Did you make the payment?", once a day while unpaid.'
                       pattern: '^[a-z0-9][a-z0-9-]*$'
                       default: cleaning-pay-ask
+                    # The two reset routes have NO default: one that is not named means that
+                    # topic's session is never reset, and that is not an error.
+                    hoursReset:
+                      type: string
+                      description: >-
+                        Ends the hours topic's agent session, once, when every day that was
+                        asked about has a value and none is outstanding. Never posted in a pass
+                        that asks. Delivers nothing to the topic.
+                      pattern: '^[a-z0-9][a-z0-9-]*$'
+                    payReset:
+                      type: string
+                      description: >-
+                        Ends the pay topic's agent session, once, when a recapped month has been
+                        paid and no recapped month is left unpaid. Never posted in a pass that
+                        sends a recap or asks. Delivers nothing to the topic.
+                      pattern: '^[a-z0-9][a-z0-9-]*$'
                 dryRun:
                   type: boolean
                   # TRUE unless the object says otherwise: creating a tab, telling the agent,
-                  # writing `_agent`, sending a recap and asking about payment must be asked
-                  # for. Governs the controller only — the agent's write tools have their own
+                  # writing `_agent`, sending a recap, asking about payment and posting a
+                  # reset must be asked for. Governs the controller only — the agent's write tools have their own
                   # switch on the agent host.
                   default: true
             status:

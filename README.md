@@ -122,6 +122,12 @@ The whole checklist, with the cleaning timesheet as the worked example:
 5. **If it asks the owner something:** one route entry with its prompt in `infra-automation`'s
    `hermes_webhook_routes`, and one AWX run. This is the only step outside this repo.
    *The `cleaning-hours` route, and the two `cleaning-pay-*` routes.*
+6. **If it talks in a long-lived topic:** a reset route for that topic, also in
+   `hermes_webhook_routes`, and one post to it as the last step of an instance, so the topic's
+   agent session ends with the work it served. Once per instance, recorded like every other
+   act, and never in a pass that says something to the same topic.
+   *`cleaning-hours-reset` and `cleaning-pay-reset`; the `reset:hours` and `reset:pay` rows of
+   `_agent`.*
 
 No new pod, hostname, token, image, pipeline or agent registration.
 

@@ -409,7 +409,8 @@ def sheet_port() -> GoogleSheets | None:
 def cleaning_timesheet(spec: dict, *, name: str, options: RunOptions | None = None,
                        now: datetime | None = None, sheet=None) -> timesheet.Plan:
     """One `CleaningTimesheet` pass: read, and — unless dry-run — create a missing tab, ask
-    about hours, send the recaps that are due, then ask about payment.
+    about hours, send the recaps that are due, ask about payment, then post the session reset
+    of a topic whose instance is finished.
 
     A dry run reads the sheet and performs nothing: no tab created, nothing sent, no `_agent`
     write. A tab it would create is reported (`Plan.create`) and shown as it would read. With
@@ -458,6 +459,10 @@ def _unless_blocked(result: timesheet.Plan) -> timesheet.Plan:
             done.append("sent the " + ", ".join(result.recaps_sent) + " recap")
         if result.pay_asked:
             done.append("asked about the payment")
+        if result.hours_reset_posted:
+            done.append("posted the hours topic's session reset")
+        if result.pay_reset_posted:
+            done.append("posted the pay topic's session reset")
         said = "; ".join(done) + "; " if done else ""
         raise timesheet.SheetError(said + "; ".join(result.blocked))
     return result

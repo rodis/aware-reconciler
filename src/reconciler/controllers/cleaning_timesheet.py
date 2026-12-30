@@ -16,13 +16,19 @@ the driver, and the same two rules as the other controllers hold:
 the month's recap (once) and "did you make the payment?" (once a day while `paid` is empty)
 go to `spec.routes.recap` and `spec.routes.payAsk`, neither before `spec.payAfterHour`.
 
+**And each conversation's session ends with the instance it served.** When the days asked
+about all have a value, and when the recapped months are all paid, the pass posts one fact to
+`spec.routes.hoursReset` / `spec.routes.payReset` — once per instance, recorded in `_agent`,
+never in a pass that says something to the same topic. A route that is not named is a topic
+that is never reset. Nothing appears in the topic; see `reconciler/timesheet.py`.
+
 **The controller creates the year's tab and `_agent` when they do not exist** — with writes on,
 before reading, once, in one request each — and after that only reads the year tab. A tab that
 exists is never restructured. Nothing happens before `spec.startDate`.
 
 **Order within a pass:** create what is missing, read, ask about hours (then write
 `asked_at`), each due recap (then its `recap_sent_at`), the pay question (then the months'
-`asked_at`), status. A pass that fails part-way is a `Failed` status with a timestamp; whatever it did not
+`asked_at`), a finished topic's reset (then its row), status. A pass that fails part-way is a `Failed` status with a timestamp; whatever it did not
 record, the next pass does again.
 
 **Being asked about the same day three evenings running is the alarm.** A 2xx from the agent is
@@ -137,6 +143,13 @@ def _status(result: timesheet.Plan, *, dry_run: bool = True) -> dict:
             parts.append("asked about the payment")
         elif result.pay_ask:
             parts.append("would ask about the payment")
+    for topic, due, posted in (("hours", result.hours_reset, result.hours_reset_posted),
+                               ("pay", result.pay_reset, result.pay_reset_posted)):
+        if posted:
+            # "posted", never "reset": the agent answers 202 whether or not anything was reset.
+            parts.append(f"posted the {topic} topic's session reset")
+        elif due:
+            parts.append(f"would post the {topic} topic's session reset")
     status["phase"] = "Outstanding" if result.outstanding or result.missing_rows else "InSync"
     status["message"] = "; ".join(parts) + (" (dry run, nothing written)" if dry_run else "")
     return status
