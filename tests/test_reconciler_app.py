@@ -470,9 +470,11 @@ def test_a_sweep_cannot_outlive_the_gap_to_its_next_firing():
 class _Pdf:
     def __init__(self):
         self.data = None
+        self.output_file = None
 
-    def render(self, *, template_id, data):
+    def render(self, *, template_id, data, output_file=None):
         self.data = data
+        self.output_file = output_file
         return {"file": "https://example.invalid/invoice.pdf"}
 
 
@@ -571,6 +573,7 @@ def test_a_whole_invoice_in_the_topic_from_figures_to_complete_with_no_mailer():
     assert items["Flight to Zurich"] == "420.00"     # said in the topic, billed once
     assert items["VAT"] == "0.00"                    # appended by the renderer, never a line
     assert pdf.data["grand_total"] == "16,884.00"
+    assert pdf.output_file == "Inv. n. 12 - The DreamHost, Inc.pdf"   # not "output.pdf"
     assert len([i for i in pdf.data["items"] if i["name"] == "Flight to Zurich"]) == 1
     assert agent.told[1] == ("invoice-pdf", {
         "cycle_key": key, "period": "2026-11-01 to 2026-11-30", "total": "USD 16,884.00",

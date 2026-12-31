@@ -104,6 +104,9 @@ stages:
     action: craftmypdf.render
     config:
       template_id: fc677b23e92ad700     # "Inv. n. 2 - The DreamHost, Inc."
+      # The name the PDF downloads under, instead of CraftMyPDF's "output.pdf". {number} is
+      # the invoice number as a plain integer: "Inv. n. 1 - The DreamHost, Inc.pdf".
+      output_file: "Inv. n. {number} - The DreamHost, Inc.pdf"
       currency: USD
       rate_per_hour: 98
       worked_item_name: Amount          # the computed line prints as a bare "Amount"

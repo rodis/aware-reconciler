@@ -10,7 +10,7 @@ import json
 import pytest
 
 from reconciler.actions import ActionContext, Services, build_action
-from reconciler.actions.render import build_invoice_data
+from reconciler.actions.render import build_invoice_data, output_file_name
 from reconciler.adapters.craftmypdf import CraftMyPdf
 from reconciler.core import Cycle, Milestone
 
@@ -174,7 +174,7 @@ def test_the_render_action_records_what_it_sent(monkeypatch):
     """The URL expires; the payload does not. A disputed invoice is only explicable if what
     was sent is stored beside what came back."""
     class FakePdf:
-        def render(self, *, template_id, data):
+        def render(self, *, template_id, data, output_file=None):
             return LIVE_SHAPE
 
     result = build_action("craftmypdf.render")(_ctx(services=Services(pdf=FakePdf())))
@@ -182,6 +182,89 @@ def test_the_render_action_records_what_it_sent(monkeypatch):
     assert result["invoice_number"] == "08-2026"
     assert result["transaction_ref"] == "75e710a8"
     assert result["sent"]["grand_total"] == "18,400.00"
+    assert "output_file" not in result
+
+
+# --- the name the PDF downloads under --------------------------------------------------------
+
+NAMED = {**CONFIG, "output_file": "Inv. n. {number} - The DreamHost, Inc.pdf"}
+
+
+class _NamedPdf:
+    def __init__(self):
+        self.calls = []
+
+    def render(self, *, template_id, data, output_file=None):
+        self.calls.append(output_file)
+        return LIVE_SHAPE
+
+
+def test_the_pdf_is_named_after_the_plain_invoice_number():
+    """A plain integer: no leading zero and no year, unlike the 08-2026 the template prints."""
+    pdf = _NamedPdf()
+    result = build_action("craftmypdf.render")(_ctx(services=Services(pdf=pdf), config=NAMED))
+
+    assert pdf.calls == ["Inv. n. 8 - The DreamHost, Inc.pdf"]
+    assert result["output_file"] == "Inv. n. 8 - The DreamHost, Inc.pdf"
+    assert result["invoice_number"] == "08-2026"          # the printed number is untouched
+
+
+@pytest.mark.parametrize("number, name", [
+    (1, "Inv. n. 1 - The DreamHost, Inc.pdf"),
+    ("01", "Inv. n. 1 - The DreamHost, Inc.pdf"),
+    (12, "Inv. n. 12 - The DreamHost, Inc.pdf"),
+])
+def test_the_file_name_never_carries_a_leading_zero(number, name):
+    assert output_file_name(_ctx(cycle=_cycle(invoice_number=number), config=NAMED)) == name
+
+
+def test_no_configured_name_leaves_the_api_default():
+    """Nothing is sent, so the API keeps its own `output.pdf`."""
+    pdf = _NamedPdf()
+    build_action("craftmypdf.render")(_ctx(services=Services(pdf=pdf)))
+    assert pdf.calls == [None]
+
+
+def test_a_pattern_naming_an_unknown_field_is_loud():
+    """Not a file called `Inv {year}.pdf` — and no render is spent finding out."""
+    pdf = _NamedPdf()
+    with pytest.raises(KeyError):
+        build_action("craftmypdf.render")(
+            _ctx(services=Services(pdf=pdf), config={**CONFIG, "output_file": "Inv {year}.pdf"}))
+    assert pdf.calls == []
+
+
+def test_a_name_with_a_path_in_it_is_refused():
+    with pytest.raises(ValueError, match="not a file name"):
+        output_file_name(_ctx(config={**CONFIG, "output_file": "invoices/{number}.pdf"}))
+
+
+def test_the_request_carries_the_file_name_only_when_one_is_given(monkeypatch):
+    import urllib.request
+    bodies = []
+
+    def fake(request, timeout=None):
+        bodies.append(json.loads(request.data))
+        return _Response(LIVE_SHAPE)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake)
+    CraftMyPdf(api_key="k").render(template_id="t", data={},
+                                   output_file="Inv. n. 1 - The DreamHost, Inc.pdf")
+    CraftMyPdf(api_key="k").render(template_id="t", data={})
+
+    assert bodies[0]["output_file"] == "Inv. n. 1 - The DreamHost, Inc.pdf"
+    assert "output_file" not in bodies[1]
+
+
+def test_the_real_definition_names_the_invoice_pdf():
+    from pathlib import Path
+
+    import yaml
+    path = Path(__file__).resolve().parents[1] / "processes" / "dreamhost_invoice.yml"
+    stages = {s["name"]: s for s in yaml.safe_load(path.read_text())["stages"]}
+    config = stages["invoice_generated"]["config"]
+    ctx = _ctx(cycle=_cycle(invoice_number=1), config=config)
+    assert output_file_name(ctx) == "Inv. n. 1 - The DreamHost, Inc.pdf"
 
 
 def test_a_missing_template_id_is_loud():

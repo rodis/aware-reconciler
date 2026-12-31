@@ -10,7 +10,8 @@ Contract, confirmed against the live API:
 
     POST https://api.craftmypdf.com/v1/create
     X-API-KEY: <key>
-    {"template_id": "...", "export_type": "json", "expiration": <minutes>, "data": {...}}
+    {"template_id": "...", "export_type": "json", "expiration": <minutes>, "data": {...},
+     "output_file": "<name>.pdf"}      # optional; the API's default is "output.pdf"
 
     -> {"status": "success", "file": "<presigned S3 url>", "transaction_ref": "...",
         "total_pages": 1, "file_size": 69353, "template_id": "..."}
@@ -21,6 +22,11 @@ maps straight onto the S3 presign, so 10080 buys the 7-day maximum (verified: 60
 a rendered invoice is the `transaction_ref` plus the payload that produced it — which is why
 the render action stores `sent` alongside. A PDF needed after the link expires is re-rendered
 from that, byte-identical inputs, rather than recovered from a URL.
+
+`output_file` is the name the PDF is stored and downloaded under. It is in the published API
+reference for `/v1/create` (a string, "default to 'output.pdf'"); what the reference does NOT
+say is which characters it accepts, so a name with spaces, a comma and dots is taken on trust
+until a live render shows the link it produces.
 
 Rendering is **not** idempotent — each call consumes a credit and mints a new transaction — so
 this retries only where a repeat cannot double-charge. See `_ask`.
@@ -62,9 +68,12 @@ class CraftMyPdf:
         self._attempts = attempts
         self._expiration = expiration_minutes
 
-    def render(self, *, template_id: str, data: dict) -> dict:
+    def render(self, *, template_id: str, data: dict, output_file: str | None = None) -> dict:
         body = {"template_id": template_id, "export_type": self._export_type,
                 "expiration": self._expiration, "data": data}
+        if output_file:
+            # Left out rather than sent empty: an absent name is the API's own "output.pdf".
+            body["output_file"] = output_file
         request = urllib.request.Request(
             self._endpoint,
             data=json.dumps(body).encode(),

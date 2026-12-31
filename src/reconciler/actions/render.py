@@ -117,6 +117,22 @@ def build_invoice_data(ctx: ActionContext) -> dict:
     }
 
 
+def output_file_name(ctx: ActionContext) -> str | None:
+    """The name the PDF is downloaded under, or None to leave the API's `output.pdf`.
+
+    `config.output_file` is a pattern whose only field is `{number}`: the cycle's invoice
+    number as a plain integer — no leading zero, no year, unlike the `01-2027` the template
+    prints. A pattern naming any other field is a KeyError, not a file called `{year}.pdf`.
+    """
+    pattern = ctx.config.get("output_file")
+    if not pattern:
+        return None
+    name = str(pattern).format(number=int(ctx.cycle.context["invoice_number"]))
+    if not name.strip() or "/" in name or "\\" in name:
+        raise ValueError(f"output_file {name!r} is not a file name")
+    return name
+
+
 @register_action("craftmypdf.render")
 def render(ctx: ActionContext) -> dict:
     """Render the invoice and record where the PDF landed."""
@@ -126,10 +142,14 @@ def render(ctx: ActionContext) -> dict:
 
     template_id = ctx.config["template_id"]      # required — never guess which template
     data = build_invoice_data(ctx)
-    result = renderer.render(template_id=template_id, data=data)
+    output_file = output_file_name(ctx)
+    result = renderer.render(template_id=template_id, data=data, output_file=output_file)
 
     logger.info("cycle %s rendered invoice %s -> %s",
                 ctx.cycle.key, data["invoice_number"], result.get("file"))
     # Keep the payload alongside the URL: a PDF whose numbers are disputed later is only
     # explicable if what was sent is recorded next to what came back.
-    return {"invoice_number": data["invoice_number"], "sent": data, **result}
+    recorded = {"invoice_number": data["invoice_number"], "sent": data}
+    if output_file:
+        recorded["output_file"] = output_file
+    return {**recorded, **result}
