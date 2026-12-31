@@ -45,4 +45,11 @@ spec:
     hours: cleaning-hours
     recap: cleaning-pay-recap
     payAsk: cleaning-pay-ask
+    # The last step of an instance: one silent post that ends the topic's agent session, so the
+    # next question starts from a short log. Once when the days asked about all have hours;
+    # once when the recapped months are all paid. The agent host must HAVE these routes (role
+    # `hermes_agent`, with its reset plugin) before this is deployed: a post to a route that
+    # does not exist fails the pass, every pass. Remove a line and that topic is never reset.
+    hoursReset: cleaning-hours-reset
+    payReset: cleaning-pay-reset
   dryRun: false

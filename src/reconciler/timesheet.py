@@ -9,6 +9,8 @@ The rule, as a desired state (task `cleaning-hours-timesheet`):
     recap       = once per ended month, when it is complete or its gaps have aged out, and its
                   rate is there: the hours and the amount to pay, to the PAY topic
     pay ask     = once a day while a recapped month's `paid` cell is empty, naming all of them
+    reset       = once per finished instance, per topic: the days asked about all have a value
+                  (hours), the recapped months are all paid (pay). The last step, and silent
 
 Two conversations, one rule (owner, 2026-12-28): the hours question goes to one agent route,
 the recap and the pay question to two others. **There is no mail.** All three are POSTs to the
@@ -22,6 +24,16 @@ that a month's recap went out, and when it last asked about that month's payment
 three are only ever used to NOT repeat something. That a month was PAID is not there: it is the
 `paid` cell beside the month's amount, the owner's own record, and clearing it restarts the
 question.
+
+**A topic's session ends with the instance it served** (task `agent-topic-context-binding`).
+A Telegram topic lives forever and its agent works better with a short log, so when an instance
+of the work is finished the pass posts one more fact, to that topic's RESET route; a plugin on
+the agent host resets the topic's session and drops the delivery — no model run, no message. It
+is posted once per instance, and "once" is a fourth thing `_agent` remembers: one row per topic
+(`reset:hours`, `reset:pay`) holding when its session was last reset. An instance is whatever
+was asked or recapped SINCE then. A reset is never posted in a pass that also says something to
+that topic, so it can never wipe a question the owner has yet to answer. The agent answers 202
+whether or not anything was reset, so the record means "posted", not "reset".
 
 **The tab is ours.** The controller creates one tab per year in the layout
 `timesheet_layout` describes, and `_agent` beside it, when they do not exist — in one
@@ -43,7 +55,7 @@ serial number (days since 1899-12-30) whatever locale or display format the owne
 would have to be created it says so (`Plan.create`) and shows the pass as it would find that
 tab, every day unanswered. `create_tabs()` creates them. `carry_out()` performs a plan in the
 one order that is safe: each POST, then its record — the hours ask and its `asked_at`, a recap
-and its `recap_sent_at`, the pay question and its `asked_at`. A record written before its act
+and its `recap_sent_at`, the pay question and its `asked_at`, a reset and its topic's row. A record written before its act
 would mint "the owner was told" for a message nobody received (ADR 0012's trip-wire 7).
 """
 
@@ -70,10 +82,24 @@ WEEKDAYS = {"Mon": 0, "Tue": 1, "Wed": 2, "Thu": 3, "Fri": 4, "Sat": 5, "Sun": 6
 EVENT_OUTSTANDING = "hours_outstanding"
 EVENT_RECAP = "month_recap"
 EVENT_PAYMENT = "payment_outstanding"
+EVENT_HOURS_COMPLETE = "hours_complete"
+EVENT_PAYMENT_COMPLETE = "payment_complete"
 NO_DAYS = "none"                                  # `unanswered` in a recap with none
 
 DEFAULT_ROUTES = {"hours": "cleaning-hours", "recap": "cleaning-pay-recap",
                   "payAsk": "cleaning-pay-ask"}
+# The reset routes have NO default: one that is not named means no reset is posted for that
+# topic, which is how a topic is left out — and how this ships before the agent host has them.
+RESET_ROUTES = ("hoursReset", "payReset")
+
+# `_agent` keys of the two topics' reset rows. Neither is a date or a month, so nothing that
+# reads the tab by date or by month ever meets them — including code from before they existed.
+RESET_HOURS = "reset:hours"
+RESET_PAY = "reset:pay"
+# The column a reset row keeps its timestamp in. A live `_agent` tab has the headers it was
+# created with and a tab that exists is never re-headed, so the record is a new ROW in a
+# column every such tab already has, not a new column.
+RESET_COLUMN = "asked_at"
 
 
 class SheetError(RuntimeError):
@@ -117,26 +143,32 @@ class Agent(Protocol):
 @dataclass(frozen=True)
 class Routes:
     """The agent's webhook routes, one per message. Two topics: `hours` is a conversation the
-    agent runs; `recap` and `pay_ask` are delivered as written, into the pay topic."""
+    agent runs; `recap` and `pay_ask` are delivered as written, into the pay topic.
+    `hours_reset` and `pay_reset` end each topic's session; None = that topic is never reset."""
 
     hours: str
     recap: str
     pay_ask: str
+    hours_reset: str | None = None
+    pay_reset: str | None = None
 
     @classmethod
     def from_dict(cls, routes) -> Routes:
         if not isinstance(routes, dict):
             raise ValueError(f"routes must be a mapping of {sorted(DEFAULT_ROUTES)}")
-        unknown = sorted(set(routes) - set(DEFAULT_ROUTES))
+        known = [*DEFAULT_ROUTES, *RESET_ROUTES]
+        unknown = sorted(set(routes) - set(known))
         if unknown:
             raise ValueError(f"routes has unknown key(s) {', '.join(unknown)}; "
-                             f"expected {sorted(DEFAULT_ROUTES)}")
+                             f"expected {sorted(known)}")
+        # A reset route that is NAMED must be a name: an empty one is a mistake, not "off".
         named = {**DEFAULT_ROUTES, **routes}
         empty = [key for key, value in named.items()
                  if not isinstance(value, str) or not value.strip()]
         if empty:
             raise ValueError(f"routes.{empty[0]} must be a route name")
-        return cls(hours=named["hours"], recap=named["recap"], pay_ask=named["payAsk"])
+        return cls(hours=named["hours"], recap=named["recap"], pay_ask=named["payAsk"],
+                   hours_reset=named.get("hoursReset"), pay_reset=named.get("payReset"))
 
 
 @dataclass(frozen=True)
@@ -410,8 +442,9 @@ def read_days(reader: Reader, spec: Spec, days: list[date]) -> dict[date, Cell |
 @dataclass
 class AgentTab:
     """The tier's own bookkeeping: one row per date (`asked_at`: the hours ask), one per month
-    (`recap_sent_at`, and `asked_at`: the last pay question). Read by header like everything
-    else."""
+    (`recap_sent_at`, and `asked_at`: the last pay question), and one per topic (`reset:hours`,
+    `reset:pay`: when its session was last reset, in `RESET_COLUMN`). Read by header like
+    everything else."""
 
     cols: dict[str, int]
     width: int
@@ -555,6 +588,12 @@ class Plan:
     asked: bool = False                           # set by `carry_out`
     recaps_sent: list[str] = field(default_factory=list)  # set by `carry_out`
     pay_asked: bool = False                       # set by `carry_out`
+    # A topic's instance is finished and its session has not been reset for it: this pass
+    # would post to that topic's reset route. Never True beside a message to the same topic.
+    hours_reset: bool = False
+    pay_reset: bool = False
+    hours_reset_posted: bool = False              # set by `carry_out`
+    pay_reset_posted: bool = False                # set by `carry_out`
     agent_tab: AgentTab | None = None
 
     @property
@@ -578,6 +617,13 @@ class Plan:
         return {"event": EVENT_PAYMENT,
                 "months": ", ".join(str(recap.label) for recap in self.pay_ask),
                 "amounts": ", ".join(str(recap.amount) for recap in self.pay_ask)}
+
+
+    def reset_body(self, event: str) -> dict:
+        """A reset, as a fact: what finished and for which timesheet. No prose — nothing
+        renders it and no model reads it. `event_type` repeats `event` because that is the
+        key the agent's webhook reads the event from; `event` is what every body here names."""
+        return {"event": event, "event_type": event, "timesheet": self.timesheet}
 
 
 def calendar_only(now: datetime, spec: Spec) -> Plan:
@@ -674,7 +720,51 @@ def plan(now: datetime, spec: Spec, sheet: Sheet) -> Plan:
         unpaid = result.unpaid
         if unpaid and not all(today_local(recap.asked_at) for recap in unpaid):
             result.pay_ask = unpaid
+
+    result.hours_reset = bool(spec.routes.hours_reset) and _hours_finished(result, agent_tab)
+    result.pay_reset = bool(spec.routes.pay_reset) and _pay_finished(result, agent_tab)
     return result
+
+
+def _since(agent_tab: AgentTab, key: str, stamps) -> bool:
+    """Whether any of `stamps` is later than the topic's last reset — or there was never one.
+    A stamp that does not read as a time is nothing having happened."""
+    reset_at = _instant(agent_tab.get(key, RESET_COLUMN))
+    times = [when for text in stamps if (when := _instant(text))]
+    return any(reset_at is None or when > reset_at for when in times)
+
+
+def _hours_finished(result: Plan, agent_tab: AgentTab) -> bool:
+    """The hours topic's instance is over: something was asked since its last reset and no
+    expected day is waiting for an answer.
+
+    While any day is outstanding there is no reset, asked today or not: the question is still
+    open in the topic. A day that was asked about and aged out of the window unanswered is no
+    longer chased, so it no longer holds the reset back. A day with no row was never asked
+    about (`missing_rows`), so it does not either.
+    """
+    if result.outstanding:
+        return False
+    return _since(agent_tab, RESET_HOURS,
+                  [agent_tab.get(key, "asked_at") for key in agent_tab.rows
+                   if to_date(key) is not None])
+
+
+def _pay_finished(result: Plan, agent_tab: AgentTab) -> bool:
+    """The pay topic's instance is over: a month recapped or asked about since the topic's
+    last reset has its `paid` cell filled, and no recapped month is left unpaid.
+
+    Not in a pass that sends a recap: the reset would follow it into the topic and wipe the
+    figures the owner is about to be asked about. And not while a recapped month's row cannot
+    be read, because then nobody knows whether it is paid. A month whose tab is gone is left in
+    peace, as everywhere else.
+    """
+    sent = [recap for recap in result.recaps
+            if recap.state == RECAP_SENT and not recap.tab_missing]
+    if result.recap_due or any(recap.problem or recap.unpaid for recap in sent):
+        return False
+    return _since(agent_tab, RESET_PAY,
+                  [stamp for recap in sent for stamp in (recap.sent_at, recap.asked_at)])
 
 
 def _month(reader: Reader, spec: Spec, agent_tab: AgentTab, current: Plan,
@@ -886,14 +976,15 @@ def create_tabs(result: Plan, spec: Spec, sheet: Sheet) -> list[str]:
 # --- performing a plan ------------------------------------------------------------------------
 
 def carry_out(result: Plan, spec: Spec, *, sheet: Sheet, agent: Agent) -> Plan:
-    """Perform a plan: the hours ask, then each recap that is due, then the pay question.
-    Raises on the first failure.
+    """Perform a plan: the hours ask, then each recap that is due, then the pay question,
+    then — last — the reset of a topic whose instance is finished. Raises on the first failure.
 
     A `blocked` recap is not sent and not recorded; the caller fails the pass with
     `Plan.blocked` AFTER this returns, so an empty rate never stops the ask.
 
     Each record is written only AFTER its act returned. `agent.notify` raises on refusal, so a
-    failed POST leaves no `asked_at` and no `recap_sent_at`, and the next pass tries again.
+    failed POST leaves no `asked_at`, no `recap_sent_at` and no reset row, and the next pass
+    tries again.
     """
     if result.create:
         # The plan was drawn against tabs that do not exist. Acting on it would ask about a
@@ -923,4 +1014,20 @@ def carry_out(result: Plan, spec: Spec, *, sheet: Sheet, agent: Agent) -> Plan:
             result.agent_tab.record(sheet, recap.month, "asked_at", stamp)
         logger.info("asked about the payment for %s",
                     ", ".join(recap.month for recap in result.pay_ask))
+
+    # Last, and never beside a message to the same topic (`plan` saw to that; checked again
+    # here because a reset after a question would wipe the question).
+    if result.hours_reset and spec.routes.hours_reset and not result.asked:
+        agent.notify(route=spec.routes.hours_reset,
+                     body=result.reset_body(EVENT_HOURS_COMPLETE))
+        result.hours_reset_posted = True
+        result.agent_tab.record(sheet, RESET_HOURS, RESET_COLUMN, stamp)
+        logger.info("posted the hours topic's session reset")
+    if (result.pay_reset and spec.routes.pay_reset
+            and not result.recaps_sent and not result.pay_asked):
+        agent.notify(route=spec.routes.pay_reset,
+                     body=result.reset_body(EVENT_PAYMENT_COMPLETE))
+        result.pay_reset_posted = True
+        result.agent_tab.record(sheet, RESET_PAY, RESET_COLUMN, stamp)
+        logger.info("posted the pay topic's session reset")
     return result

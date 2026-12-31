@@ -495,7 +495,11 @@ def test_the_crd_and_the_rule_agree_on_the_defaults():
     routes = crd["routes"]["properties"]
     assert (bare.routes.hours, bare.routes.recap, bare.routes.pay_ask) == (
         routes["hours"]["default"], routes["recap"]["default"], routes["payAsk"]["default"])
-    assert set(routes) == set(timesheet.DEFAULT_ROUTES)
+    # The reset routes are declared and have no default: not naming one is how a topic is
+    # left out, so neither the API server nor the rule may fill one in.
+    assert set(routes) == {*timesheet.DEFAULT_ROUTES, *timesheet.RESET_ROUTES}
+    assert not any("default" in routes[name] for name in timesheet.RESET_ROUTES)
+    assert (bare.routes.hours_reset, bare.routes.pay_reset) == (None, None)
     # An object with no `routes` at all still gets each route's default from the API server.
     assert crd["routes"]["default"] == {}
     assert set(crd["workDays"]["items"]["enum"]) == set(timesheet.WEEKDAYS)
@@ -576,7 +580,14 @@ def test_the_home_object_as_it_is_deployed_from_its_first_pass_to_new_year(ports
     book.tabs["2026"][11][layout.PAID] = serial(d("2026-12-31"))
     plan = run(spec, book, dry_run=dry_run, now=zurich(2027, 1, 1, 0, 5))
     assert plan.created == ["2027"] and book.created[-1][1][1][layout.RATE] == 20
-    assert agent.calls == []                                  # before payAfterHour
+    # Nothing is SAID before payAfterHour. November is paid and no recapped month is left
+    # unpaid, so the pay topic's session is reset — silently, and before December's recap
+    # arrives in it, not after.
+    assert agent.calls == [("cleaning-pay-reset", {
+        "event": "payment_complete", "event_type": "payment_complete", "timesheet": "home"})]
+    assert book.appended[-1] == ("_agent", ["reset:pay", "2027-01-01T00:05:00+01:00", ""])
+    book.tabs["_agent"].append(["reset:pay", "2027-01-01T00:05:00+01:00", ""])
+    agent.calls.clear()
     plan = run(spec, book, dry_run=dry_run, now=zurich(2027, 1, 1, 9))
     assert [route for route, _ in agent.calls] == ["cleaning-pay-recap"]
     assert plan.recaps_sent == ["2026-12"] and agent.calls[0][1]["hours"] == "27"
@@ -639,7 +650,9 @@ def test_the_header_fields_are_deleted_not_left_optional():
                         "backfillDays", "payAfterHour", "routes", "dryRun"}
     assert "agentRoute" not in OBJECT["spec"]
     assert OBJECT["spec"]["routes"] == {"hours": "cleaning-hours", "recap": "cleaning-pay-recap",
-                                        "payAsk": "cleaning-pay-ask"}
+                                        "payAsk": "cleaning-pay-ask",
+                                        "hoursReset": "cleaning-hours-reset",
+                                        "payReset": "cleaning-pay-reset"}
     assert not {"headers", "summary"} & (declared | set(OBJECT["spec"]))
     text = (ROOT / "deploy/operator/cleaningtimesheet-home.yml").read_text()
     assert "REPLACE-ME" not in text and "monthNames" not in text
@@ -700,3 +713,63 @@ def _swap_default_registry(kopf, registry):
         yield
     finally:
         kopf.set_default_registry(previous)
+
+
+# --- the reset, through the composition ------------------------------------------------------
+
+RESET_SPEC = {**SPEC, "routes": {**SPEC["routes"], "hoursReset": "cleaning-hours-reset",
+                                 "payReset": "cleaning-pay-reset"}}
+ANSWERED = {**DEC, "2026-12-21": 3, "2026-12-22": 0}
+ASKED = {"2026-12-21": ("2026-12-22T18:00:00+01:00", ""),
+         "2026-12-22": ("2026-12-22T18:00:00+01:00", ""),
+         "2026-11": ("2026-12-02T09:00:00+01:00", "2026-12-01T09:00:00+01:00")}
+
+
+def test_a_dry_run_posts_no_reset_and_says_it_would(ports):
+    agent, _ = ports
+    book = sheet(ANSWERED, ASKED, paid=NOV_PAID)
+    plan = run(RESET_SPEC, book, dry_run=True, now=EVENING)
+    assert plan.hours_reset and plan.pay_reset
+    assert agent.calls == [] and book.untouched
+    message = cleaning_timesheet._status(plan, dry_run=True)["message"]
+    assert "would post the hours topic's session reset" in message
+    assert "would post the pay topic's session reset" in message
+
+
+def test_a_real_pass_posts_each_reset_and_records_it_and_the_status_says_posted(ports):
+    agent, _ = ports
+    book = sheet(ANSWERED, ASKED, paid=NOV_PAID)
+    plan = run(RESET_SPEC, book, dry_run=False, now=EVENING)
+    assert [route for route, _ in agent.calls] == ["cleaning-hours-reset", "cleaning-pay-reset"]
+    assert [row[0] for _, row in book.appended] == ["reset:hours", "reset:pay"]
+    assert book.written == [] and {tab for tab, _ in book.appended} == {"_agent"}
+    status = cleaning_timesheet._status(plan, dry_run=False)
+    assert status["phase"] == "InSync"
+    assert "posted the hours topic's session reset" in status["message"]
+    assert "posted the pay topic's session reset" in status["message"]
+    # A 202 says nothing about the plugin, so the status never claims the session WAS reset.
+    assert "would" not in status["message"]
+
+
+def test_a_blocked_pass_still_resets_the_hours_topic_and_says_so_in_the_failure(ports):
+    """An empty rate fails the pass after everything that could be done was done; the hours
+    topic's reset is one of those things."""
+    agent, _ = ports
+    book = sheet(ANSWERED, {k: v for k, v in ASKED.items() if k != "2026-11"},
+                 months={11: (25, "", 0)})
+    with pytest.raises(timesheet.SheetError) as caught:
+        run(RESET_SPEC, book, dry_run=False, now=EVENING)
+    assert [route for route, _ in agent.calls] == ["cleaning-hours-reset"]
+    message = str(caught.value)
+    assert message.startswith("posted the hours topic's session reset; ")
+    assert "the rate for 2026-11 is empty" in message
+
+
+def test_the_objects_reset_routes_are_the_two_the_agent_host_declares():
+    routes = timesheet.Spec.from_dict(OBJECT["spec"], name="home").routes
+    assert (routes.hours_reset, routes.pay_reset) == ("cleaning-hours-reset",
+                                                      "cleaning-pay-reset")
+    import re
+    declared = SCHEMA["properties"]["spec"]["properties"]["routes"]["properties"]
+    for key in timesheet.RESET_ROUTES:
+        assert re.match(declared[key]["pattern"], OBJECT["spec"]["routes"][key])
