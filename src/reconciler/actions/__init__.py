@@ -30,7 +30,8 @@ _REGISTRY: dict[str, "Action"] = {}
 
 
 class PdfRenderer(Protocol):
-    def render(self, *, template_id: str, data: dict) -> dict: ...
+    def render(self, *, template_id: str, data: dict,
+               output_file: str | None = None) -> dict: ...
 
 
 class LabelRemover(Protocol):
