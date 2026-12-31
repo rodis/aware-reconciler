@@ -170,10 +170,11 @@ for the modules that exist; a new module should arrive with the same.
 - **Import the rule; never a controller, never the reader** (`mcp_server.py`, which stays
   read-only by construction), never the server.
 - **If it writes to MySQL, it has its own user and its own DSN**, never the operator's
-  (`MYSQL_DATABASE_URL` can rewrite every milestone). Grant it per table, and only what the
-  tools do: the invoice's user holds SELECT on `cycles` and `milestones` and SELECT, INSERT on
-  `owner_answers`. A tool never writes a milestone — it records what the owner said, and the
-  reconciler decides what that means on its next pass.
+  (`MYSQL_DATABASE_URL` can rewrite every milestone). The invoice's user holds SELECT and
+  INSERT, no UPDATE or DELETE. DreamHost grants per database, not per table, so that INSERT
+  reaches every table: the user cannot change or remove a recorded row, but the database would
+  let it insert a milestone. The code is what does not — a tool never writes a milestone, it
+  records what the owner said, and the reconciler decides what that means on its next pass.
 - **If it needs the operator's object** (work days, the start date), mount that object as a file —
   a `configMapGenerator` entry in `deploy/kustomization.yml` over the same YAML the operator
   applies — rather than reading the Kubernetes API. The pod has no service-account token.

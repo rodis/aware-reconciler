@@ -9,10 +9,15 @@ agent's job, and committing what it read is a tool call with typed arguments.
 
 **What the tools write is one row per answer, in `owner_answers`** (migrations/002): a line
 added, a line withdrawn, the figures approved, the PDF approved. Append-only — nothing is
-updated or deleted, a correction is a new row. The service's MySQL user holds INSERT on that
-table and SELECT on what it reads, and nothing else. **The agent never writes a milestone:**
-the reconciler finds the recorded approval on its next pass and records the stage itself
+updated or deleted, a correction is a new row. **The agent never writes a milestone:** the
+reconciler finds the recorded approval on its next pass and records the stage itself
 (`finder.OwnerAnswerFinder`).
+
+**That last rule is held by this code, not by the database.** The service has its own MySQL
+user with SELECT and INSERT and no UPDATE or DELETE — but DreamHost grants per database, so
+the INSERT covers `milestones` too. The user cannot alter a recorded milestone; it could insert
+one that is not recorded yet. No tool here does, and the adapter's only INSERT is into
+`owner_answers`.
 
 **It fails closed, and every refusal is an error the agent relays.** One token opens every tool
 on the service, so what that token is worth here is exactly this:

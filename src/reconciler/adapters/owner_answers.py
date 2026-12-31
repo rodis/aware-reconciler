@@ -4,7 +4,12 @@ Two classes, split the way `adapters.mysql` splits its readers from `MysqlWriter
 reconciler is handed `MysqlOwnerAnswers` and cannot write an answer with it; the agent-tools
 service is handed `MysqlOwnerAnswerLog`, which can append one and can do nothing else to the
 table. There is no UPDATE and no DELETE in this module, and the tools' MySQL user could not run
-one: it holds SELECT and INSERT here, SELECT on `cycles` and `milestones`, and nothing more.
+one: it holds SELECT and INSERT and nothing more.
+
+**Those two privileges are on the whole database, not on this table** — DreamHost grants per
+database. So the database does NOT stop that user inserting a row into `milestones` or `cycles`
+(it cannot change or remove an existing one). This module is what stops it: its one INSERT
+names `owner_answers`, and `tests/test_mysql_migrate.py` fails if a second write appears here.
 
 What the rows mean is `reconciler.owner_answers`; this is only how they travel.
 """

@@ -76,9 +76,11 @@ spec:
                 secretKeyRef:
                   {name: reconciler-credentials, key: CLEANING_SPREADSHEET_ID, optional: true}
             # The invoice's (agent_tools/invoice.py). Its OWN MySQL user, not the operator's:
-            # SELECT on `cycles` and `milestones`, SELECT and INSERT on `owner_answers`, and
-            # nothing else (owner, 2026-12-31). The operator's DSN (MYSQL_DATABASE_URL, in the
-            # same Secret) can rewrite every milestone and must never be referenced here.
+            # SELECT and INSERT, no UPDATE or DELETE (owner, 2026-12-31). On the WHOLE database
+            # — DreamHost grants per database, not per table — so this user can insert into
+            # `milestones` as well as `owner_answers`; it cannot change or delete a row. The
+            # operator's DSN (MYSQL_DATABASE_URL, in the same Secret) can rewrite every
+            # milestone and must never be referenced here.
             - name: AGENT_TOOLS_MYSQL_DATABASE_URL
               valueFrom:
                 secretKeyRef:

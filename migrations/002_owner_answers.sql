@@ -9,9 +9,16 @@
 -- APPEND-ONLY, and that is the whole design. Nothing here is ever updated or deleted: a
 -- correction is a new row. A line added by mistake is not removed, it is WITHDRAWN by a later
 -- row that names it. So the table is the conversation's outcome in the order it happened, and
--- the service that writes it needs INSERT and nothing else — it is the one pod in the
--- namespace the internet can reach, and its MySQL user holds SELECT on `cycles` and
--- `milestones`, SELECT and INSERT on this table, and no other privilege.
+-- the service that writes it needs INSERT and no UPDATE or DELETE.
+--
+-- WHAT THAT SERVICE'S MYSQL USER CAN DO, stated as it is and not as it was wished. It is the
+-- one pod in the namespace the internet can reach, so it has a user of its own. DreamHost
+-- grants privileges per DATABASE, not per table, so that user holds SELECT and INSERT on every
+-- table of this database and no UPDATE or DELETE. It can therefore change or remove nothing
+-- that is recorded — but it CAN insert a row anywhere, `milestones` and `cycles` included: a
+-- milestone no stage has recorded yet (an approval, a `cycle_voided`) is within its reach.
+-- Nothing in the database prevents that. What does is the code: the service's only INSERT is
+-- the one into this table (src/reconciler/adapters/owner_answers.py, and a test holds it).
 --
 -- THIS IS NOT A MILESTONE, and the agent never writes one. A row says what the owner said; the
 -- reconciler decides what that means for the process and records the milestone itself,

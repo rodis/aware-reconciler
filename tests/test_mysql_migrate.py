@@ -166,9 +166,15 @@ def test_the_owner_answers_adapter_reads_and_writes_only_columns_that_exist():
 
 
 def test_the_owner_answers_adapter_never_updates_or_deletes():
-    """The table is append-only, and the service that writes it holds INSERT and no more: a
-    statement here that needed UPDATE or DELETE would fail in production, on the owner's yes."""
+    """The table is append-only, and the service that writes it holds SELECT and INSERT and no
+    more: a statement here that needed UPDATE or DELETE would fail in production, on the
+    owner's yes.
+
+    And the one INSERT must be the one into `owner_answers`. That user's INSERT covers the whole
+    database (DreamHost grants per database), `milestones` included, so this module's text is
+    the only thing between the internet-facing pod and a milestone it wrote itself."""
     source = (ROOT / "src/reconciler/adapters/owner_answers.py").read_text()
     statements = re.findall(r'"""\s*\n\s*(SELECT|INSERT|UPDATE|DELETE|REPLACE)\b', source)
     assert set(statements) == {"INSERT", "SELECT"}
     assert "ON DUPLICATE KEY" not in source
+    assert re.findall(r"INSERT INTO (\w+)", source) == ["owner_answers"]
