@@ -80,6 +80,24 @@ def test_the_body_sent_is_the_body_signed(monkeypatch):
     assert json.loads(captured.request.data) == body
 
 
+@pytest.mark.parametrize("body, said", [
+    ({"cycle_key": "dh_invoice_2026_012", "event": "cycle_completed"}, "dh_invoice_2026_012"),
+    # A service's post has no cycle: it used to be logged as "told the agent about None".
+    ({"event": "hours_complete", "event_type": "hours_complete", "timesheet": "home"},
+     "hours_complete"),
+    ({"amount": "625"}, "a fact"),
+])
+def test_the_log_line_names_what_was_sent_and_its_route_never_none(monkeypatch, caplog, body,
+                                                                   said):
+    monkeypatch.setattr("urllib.request.urlopen", _Captured())
+    with caplog.at_level("INFO", logger="reconciler.adapters.agent"):
+        HermesWebhook(base_url="http://agent:8644", secret=SECRET).notify(
+            route="cleaning-hours-reset", body=body)
+    (line,) = [record.getMessage() for record in caplog.records]
+    assert line == f"told the agent about {said} on route cleaning-hours-reset (HTTP 202)"
+    assert "None" not in line and "625" not in line
+
+
 def test_an_http_refusal_raises_rather_than_recording_a_lie(monkeypatch):
     def refuse(request, timeout=None):
         raise urllib.error.HTTPError(request.full_url, 401, "Unauthorized", {},

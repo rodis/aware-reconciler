@@ -55,7 +55,11 @@ class HermesWebhook:
                      "X-Webhook-Signature-V2": signature})
         try:
             with urllib.request.urlopen(request, timeout=self._timeout) as response:
-                logger.info("told the agent about %s (HTTP %s)", body.get("cycle_key"),
+                # A cycle's stage names its cycle; a service's post (the cleaning timesheet's
+                # questions and resets) has no cycle and names its event. Never the whole
+                # body: a recap's carries amounts.
+                subject = body.get("cycle_key") or body.get("event") or "a fact"
+                logger.info("told the agent about %s on route %s (HTTP %s)", subject, route,
                             response.status)
         except urllib.error.HTTPError as exc:
             # Raise, never swallow. The stage that calls this records a milestone on success, so
