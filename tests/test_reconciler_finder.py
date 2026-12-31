@@ -5,8 +5,13 @@ approval close another's gate — and with a monthly invoice and an ad-hoc bonus
 open at once, that is not hypothetical.
 """
 
-from reconciler.core import Cycle, Milestone
-from reconciler.finder import NeonEvents, SignalFinder
+from decimal import Decimal
+
+import pytest
+
+from reconciler.core import EVIDENCE_TIME_KEY, Cycle, Milestone
+from reconciler.finder import NeonEvents, OwnerAnswerFinder, SignalFinder
+from reconciler.owner_answers import Answer
 
 APPROVED = "email_labeled_invoice_approved"
 
@@ -190,120 +195,121 @@ def test_an_act_payload_is_stamped_with_now():
     assert event_time({"lines": []}, 4242) == 4242
 
 
-# --- reply gates --------------------------------------------------------------------------
+# --- owner answers: the invoice's two gates ---------------------------------------------------
 
-class FakeGmail:
-    """A CandidateSource answering from a scripted mailbox, recording the query it was asked."""
+class FakeAnswers:
+    """An `AnswerStore` answering from scripted rows, recording which cycle it was asked for."""
 
-    def __init__(self, mails):
-        self.mails = mails
+    def __init__(self, *rows, fail=None):
+        self.rows = list(rows)
         self.asked = []
+        self.fail = fail
 
-    def candidates(self, signal, since):
-        self.asked.append(signal)
-        return [(ts, body) for ts, body in self.mails if ts >= since]
-
-
-SUBJECT = "Invoice 12 — please check and approve"
-REPLY_SIGNAL = {"source": "gmail", "correlate_on": "subject", "reply": {"accept": ["yes"]}}
-
-
-def _sent(ts, text, subject=f"Re: {SUBJECT}", thread="t1", upstream_id="r1"):
-    return (ts, {"subject": subject, "snippet": text, "labels": ["SENT"],
-                 "gmail_thread_id": thread, "upstream_id": upstream_id})
+    def answers(self, cycle_key):
+        self.asked.append(cycle_key)
+        if self.fail:
+            raise self.fail
+        return [row for row in self.rows if row.cycle_key == cycle_key]
 
 
-def _original(ts=2000, thread="t1", upstream_id="o1"):
-    return (ts, {"subject": SUBJECT, "snippet": "Invoice 12 ...", "labels": ["INBOX"],
-                 "gmail_thread_id": thread, "upstream_id": upstream_id})
+KEY = "dh_invoice_2026_007"
+FIGURES = {"source": "owner_answer", "answer": "figures_approved"}
+PDF_SIGNAL = {"source": "owner_answer", "answer": "pdf_approved"}
 
 
-def test_a_yes_reply_closes_the_gate_and_names_the_mail_it_answered():
-    gmail = FakeGmail([_original(), _sent(2500, "Yes! On Sat, ... wrote: > Invoice 12")])
-    found = SignalFinder(gmail).find(REPLY_SIGNAL, _cycle(), 2000, _requested(SUBJECT))
-    assert found["answer"] == "yes"
-    assert found["matched_at"] == 2500
-    assert found["evidence"]["upstream_id"] == "r1"
-    assert found["replied_to"] == "o1"
-    assert f'subject:"{SUBJECT}"' in gmail.asked[0]["q"]
+def _answer(row_id, kind, recorded_at=5000, cycle_key=KEY, **fields):
+    return Answer(id=row_id, cycle_key=cycle_key, kind=kind, recorded_at=recorded_at, **fields)
 
 
-def test_the_match_carries_every_reply_in_the_thread_up_to_the_yes():
-    """`lines.from_reply` reads expenses out of replies that did NOT close the gate, so the
-    match has to carry them. Fetching is this side's job — an action re-asking Gmail for a
-    thread the finder already had in hand would put the loop in two places again."""
-    gmail = FakeGmail([
-        _original(),
-        _sent(2400, "no, add the travel", upstream_id="r1"),
-        _sent(2500, "yes", upstream_id="r2"),
-        _sent(2600, "actually one more thing", upstream_id="r3"),
-    ])
-
-    found = SignalFinder(gmail).find(REPLY_SIGNAL, _cycle(), 2000, _requested(SUBJECT))
-
-    # Up to and including the yes. Anything sent AFTER it belongs to the next conversation,
-    # not to the approval this milestone records.
-    assert [r["upstream_id"] for r in found["thread_replies"]] == ["r1", "r2"]
+def _added(row_id, description, amount, **kw):
+    return _answer(row_id, "line_added", description=description, amount=Decimal(amount), **kw)
 
 
-def test_another_threads_replies_never_join_the_evidence():
-    """A re-sent request starts a fresh thread, and only the answered one is this cycle's."""
-    gmail = FakeGmail([
-        _original(),
-        _sent(2400, "no, add the travel", thread="t9", upstream_id="other"),
-        _sent(2500, "yes", upstream_id="r2"),
-    ])
-
-    found = SignalFinder(gmail).find(REPLY_SIGNAL, _cycle(), 2000, _requested(SUBJECT))
-
-    assert [r["upstream_id"] for r in found["thread_replies"]] == ["r2"]
+def _find(signal, *rows, since=10**12, cycle_key=KEY):
+    return OwnerAnswerFinder(FakeAnswers(*rows)).find(signal, _cycle(cycle_key), since, {})
 
 
-def test_a_no_or_a_question_leaves_the_gate_open():
-    for text in ("No, the days are wrong", "I forgot the travel expense", ""):
-        gmail = FakeGmail([_original(), _sent(2500, text)])
-        assert SignalFinder(gmail).find(REPLY_SIGNAL, _cycle(), 2000, _requested(SUBJECT)) is None
+def test_nothing_recorded_means_still_waiting():
+    assert _find(FIGURES) is None
+    assert _find(FIGURES, _added(1, "Train", "45.20")) is None
 
 
-def test_the_request_itself_never_counts_even_though_it_mentions_approve():
-    """Only SENT mail is ours. The request arrives from the relay's sender."""
-    gmail = FakeGmail([(2500, {"subject": SUBJECT, "snippet": "yes", "labels": ["INBOX"],
-                               "gmail_thread_id": "t1", "upstream_id": "o1"})])
-    assert SignalFinder(gmail).find(REPLY_SIGNAL, _cycle(), 2000, _requested(SUBJECT)) is None
+def test_a_recorded_approval_closes_its_gate_stamped_with_the_answers_time():
+    """Not the pass's time: the fact happened when the owner said yes. And `since` plays no
+    part — it is far in the future here and the approval is still found."""
+    found = _find(FIGURES, _answer(3, "figures_approved", recorded_at=5000))
+    assert found == {"matched": "owner_answer", "matched_at": 5000,
+                     "answer": "figures_approved", "answer_id": 3, "owner_lines": []}
+    assert EVIDENCE_TIME_KEY == "matched_at"
 
 
-def test_a_reply_to_another_invoice_does_not_close_this_gate():
-    gmail = FakeGmail([_sent(2500, "yes", subject="Re: Invoice 13 — please check and approve")])
-    assert SignalFinder(gmail).find(REPLY_SIGNAL, _cycle(), 2000, _requested(SUBJECT)) is None
+def test_each_gate_is_closed_only_by_its_own_answer():
+    assert _find(PDF_SIGNAL, _answer(3, "figures_approved")) is None
+    assert _find(FIGURES, _answer(3, "pdf_approved")) is None
+    assert _find(PDF_SIGNAL, _answer(3, "figures_approved"), _answer(9, "pdf_approved", 7000)) == {
+        "matched": "owner_answer", "matched_at": 7000, "answer": "pdf_approved", "answer_id": 9}
 
 
-def test_gate_two_s_reply_cannot_close_gate_one():
-    gmail = FakeGmail([_sent(2500, "yes", subject="Re: Invoice 12-2026 — PDF ready to submit")])
-    assert SignalFinder(gmail).find(REPLY_SIGNAL, _cycle(), 2000, _requested(SUBJECT)) is None
+def test_an_approval_for_another_cycle_never_closes_this_one():
+    """Two invoices open at once — a monthly and a bonus — share the topic. The cycle key is
+    the whole tie."""
+    other = _answer(3, "figures_approved", cycle_key="dh_invoice_2026_013")
+    store = FakeAnswers(other)
+    assert OwnerAnswerFinder(store).find(FIGURES, _cycle(KEY), 0, {}) is None
+    assert store.asked == [KEY]
+    assert _find(FIGURES, other, cycle_key="dh_invoice_2026_013") is not None
 
 
-def test_stacked_reply_prefixes_are_stripped():
-    gmail = FakeGmail([_sent(2500, "yes", subject=f"RE: Fwd: re:{SUBJECT}")])
-    assert SignalFinder(gmail).find(REPLY_SIGNAL, _cycle(), 2000, _requested(SUBJECT))
+def test_the_figures_approval_carries_the_lines_standing_when_it_was_given():
+    found = _find(FIGURES,
+                  _added(1, "Train", "45.20"),
+                  _added(2, "Hotel", "230.50"),
+                  _answer(3, "line_withdrawn", withdraws=2),
+                  _added(4, "Bonus", "2000"),
+                  _answer(5, "figures_approved", recorded_at=6000))
+    assert found["owner_lines"] == [
+        {"id": 1, "description": "Train", "amount": "45.20", "kind": "manual"},
+        {"id": 4, "description": "Bonus", "amount": "2000", "kind": "manual"}]
+    # Not under `lines`: `compute.total` sums every `lines` it finds.
+    assert "lines" not in found
 
 
-def test_a_later_yes_after_a_no_closes_the_gate():
-    gmail = FakeGmail([_original(), _sent(2500, "no wait", upstream_id="r1"),
-                       _sent(2600, "yes", upstream_id="r2")])
-    found = SignalFinder(gmail).find(REPLY_SIGNAL, _cycle(), 2000, _requested(SUBJECT))
-    assert found["evidence"]["upstream_id"] == "r2"
+def test_a_line_recorded_after_the_approval_is_not_part_of_it():
+    """The tools refuse one; if a row lands anyway it must not reach an invoice whose figures
+    were approved without it. The same holds for a late withdrawal."""
+    found = _find(FIGURES,
+                  _added(1, "Train", "45.20"),
+                  _answer(2, "figures_approved"),
+                  _added(3, "Late", "999"),
+                  _answer(4, "line_withdrawn", withdraws=1))
+    assert [line["description"] for line in found["owner_lines"]] == ["Train"]
 
 
-def test_a_reply_gate_without_subject_correlation_is_a_definition_error():
-    import pytest
-    with pytest.raises(ValueError, match="correlate_on: subject"):
-        SignalFinder(FakeGmail([])).find({"source": "gmail", "correlate_on": "invoice_number",
-                                          "reply": {}}, _cycle(), 0,
-                                         {"x": Milestone("x", 1, {"invoice_number": 12})})
+def test_the_first_approval_is_the_one_that_counts():
+    found = _find(FIGURES, _answer(2, "figures_approved", 5000), _added(3, "Late", "1"),
+                  _answer(4, "figures_approved", 9000))
+    assert (found["answer_id"], found["matched_at"], found["owner_lines"]) == (2, 5000, [])
 
 
-def test_an_unquoted_yaml_yes_is_refused_not_read_as_true():
-    import pytest
-    with pytest.raises(ValueError, match="quoted"):
-        SignalFinder(FakeGmail([])).find({**REPLY_SIGNAL, "reply": {"accept": [True]}},
-                                         _cycle(), 0, _requested(SUBJECT))
+def test_an_unreachable_store_raises_rather_than_reading_as_not_answered():
+    finder = OwnerAnswerFinder(FakeAnswers(fail=RuntimeError("mysql is down")))
+    with pytest.raises(RuntimeError, match="mysql is down"):
+        finder.find(FIGURES, _cycle(), 0, {})
+
+
+@pytest.mark.parametrize("answer", [None, "yes", "line_added", "approved"])
+def test_a_gate_waiting_for_an_answer_nobody_can_record_is_a_definition_error(answer):
+    signal = {"source": "owner_answer", **({"answer": answer} if answer else {})}
+    with pytest.raises(ValueError, match="figures_approved"):
+        _find(signal, _answer(1, "figures_approved"))
+
+
+def test_the_reply_gate_is_gone():
+    """A `reply:` block used to make `SignalFinder` search Sent mail for a yes. It is not read
+    any more; nothing in the shipped process carries one."""
+    import inspect
+
+    from reconciler import finder
+
+    source = inspect.getsource(finder.SignalFinder)
+    assert "reply" not in source and "thread_replies" not in source

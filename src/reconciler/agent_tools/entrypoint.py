@@ -10,3 +10,4 @@ To add a service's tools: write `agent_tools/<service>.py`, add its import below
 """
 
 from reconciler.agent_tools import cleaning_timesheet  # noqa: F401
+from reconciler.agent_tools import invoice  # noqa: F401

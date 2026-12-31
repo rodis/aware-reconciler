@@ -160,14 +160,39 @@ def test_the_invoice_has_two_approval_gates():
     assert order.index("invoice_approved") > order.index("invoice_emailed")
 
 
-def test_both_gates_are_closed_by_a_yes_reply_told_apart_by_subject():
-    """One mechanism for both gates; correlation is on subject, so a reply to gate ①'s mail
-    can never close gate ②."""
+def test_both_gates_are_closed_by_a_recorded_answer_told_apart_by_which_answer():
+    """One mechanism for both gates — the owner's approval, recorded by the agent — and a
+    different answer for each, so approving the figures can never close the PDF's gate. Tied
+    to the cycle by its key: no subject, no label, no reply and no time window."""
     invoice = load_definitions(PROCESSES_DIR)[0]
-    gates = [s for s in invoice.stages if s.name in ("data_approved", "invoice_approved")]
-    assert all(g.signal["reply"]["accept"] == ["yes"] for g in gates)
-    assert all(g.signal["correlate_on"] == "subject" for g in gates)
-    assert not any("label" in g.signal for g in gates)
+    gates = {s.name: s.signal for s in invoice.stages
+             if s.name in ("data_approved", "invoice_approved")}
+    assert gates == {
+        "data_approved": {"source": "owner_answer", "answer": "figures_approved"},
+        "invoice_approved": {"source": "owner_answer", "answer": "pdf_approved"}}
+
+
+def test_the_two_questions_go_to_the_topic_routes_under_their_old_stage_names():
+    """A renamed stage is re-run on every completed cycle, so the names stay although the
+    questions are no longer mailed."""
+    invoice = load_definitions(PROCESSES_DIR)[0]
+    asked = {s.name: (s.action, s.config.get("route")) for s in invoice.stages
+             if s.name in ("approval_requested", "invoice_emailed")}
+    assert asked == {"approval_requested": ("notify.approval_request", "invoice-figures"),
+                     "invoice_emailed": ("notify.invoice_ready", "invoice-pdf")}
+
+
+def test_the_owner_mail_archive_stages_are_gone_and_the_payment_ones_stay():
+    invoice = load_definitions(PROCESSES_DIR)[0]
+    archives = [s.name for s in invoice.stages if s.action == "gmail.archive"]
+    assert archives == ["payment_submitted_mail_archived", "payment_processed_mail_archived"]
+
+
+def test_every_action_the_invoice_names_is_built():
+    from reconciler.actions import registered_actions
+
+    invoice = load_definitions(PROCESSES_DIR)[0]
+    assert {s.action for s in invoice.stages if s.kind == "act"} <= set(registered_actions())
 
 
 def test_no_await_waits_to_be_told():
@@ -175,7 +200,7 @@ def test_no_await_waits_to_be_told():
     depositing events) makes "nothing is watching" indistinguishable from "not yet"."""
     invoice = load_definitions(PROCESSES_DIR)[0]
     sources = {s.signal["source"] for s in invoice.stages if s.kind == "await"}
-    assert sources <= {"gmail", "classify"}
+    assert sources <= {"owner_answer", "classify"}
 
 
 def test_payment_stages_follow_the_observed_order():

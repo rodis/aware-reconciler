@@ -12,9 +12,9 @@ polling connector pushing events — put the "has it happened yet?" loop in two 
 made "n8n is down" indistinguishable from "not approved yet". A synchronous question fails
 loudly; a missing push is silent.
 
-For a human decision there is nothing to interpret: **applying a Gmail label IS the decision**.
 Classification is reserved for genuine semantic work, like telling a *submitted* payment from
-a merely *processed* one.
+a merely *processed* one. A human decision is never interpreted here: the owner's yes is
+recorded by the agent through a tool, and `OwnerAnswerFinder` finds the record.
 
 **Where a classifier sits is load-bearing.** It runs last, after every deterministic filter, so
 it is asked only about mail already known to be from the right sender and about the right
@@ -27,7 +27,8 @@ import re
 from typing import Protocol
 
 from reconciler.classify import Classifier
-from reconciler.core import Cycle, Milestone
+from reconciler.core import EVIDENCE_TIME_KEY, Cycle, Milestone
+from reconciler.owner_answers import FIGURES_APPROVED, PDF_APPROVED, first, standing_lines
 
 logger = logging.getLogger("reconciler.finder")
 
@@ -52,7 +53,6 @@ class SignalFinder:
                           appear somewhere in the message's text
         where:            plain field equality filters, e.g. {from: accounting@example.com}
         classify:         a yes/no question a `Classifier` answers about the message
-        reply:            the human answers by REPLYING to a mail we sent (see below)
         slack_seconds:    how far before `since` to look
 
     **Slack is not sloppiness.** For a mail we sent ourselves, the evidence's time is the
@@ -66,28 +66,6 @@ class SignalFinder:
     in a sentence, so the tie has to be a substring test. It is still deterministic, and it is
     still what makes the widened window safe — the classifier is never asked whose invoice a
     mail is about.
-
-    **`reply` is a yes/no gate closed by answering the mail.** With `correlate_on: subject` it
-    narrows the search to that subject, and a candidate matches only if it is
-
-    - **ours**: it carries Gmail's `SENT` label. The mail we sent arrives from the relay's
-      sender, never from this mailbox, so `SENT` can only be the human's reply;
-    - **a reply to this cycle's mail**: its subject equals the expected one once `Re:`/`Fwd:`
-      prefixes are stripped;
-    - **a yes**: the first word of its text is in `reply.accept`. Anything else (a "no", a
-      question, a forgotten line) is logged and leaves the gate open. No interpretation:
-      reading free text is a later, separate step.
-
-    The match records `replied_to`, the original mail in the same thread, because that is the
-    one sitting in the inbox: archiving it archives the thread, since a reply never has `INBOX`.
-
-    It also records `thread_replies` — every reply in that thread up to the approving one, with
-    its body. **This does not widen what the gate decides**: the gate is still "the first word
-    of a reply to this subject is in `accept`", and nothing else. The extra replies are carried
-    because a reply that was *not* a yes may still have said something a later stage needs — an
-    `Expenses` block typed before approving — and fetching is this side's job, so collecting it
-    here is what stops an action re-asking Gmail for a thread the finder already had in hand.
-    Reading it is `lines.from_reply`'s job; this stays a matcher.
 
     Filters run cheapest-first and the classifier runs **last**, so a reconcile that finds no
     plausible mail spends nothing on interpretation.
@@ -133,19 +111,6 @@ class SignalFinder:
                 f"cycle {cycle.key}: signal asks a `classify` question but no classifier "
                 f"is wired for source {signal.get('source', '?')!r}")
 
-        reply = signal.get("reply")
-        if reply is not None:
-            if correlate_on != "subject" or expected is None:
-                raise ValueError(f"cycle {cycle.key}: a `reply` signal needs `correlate_on: subject`")
-            words = reply.get("accept", ["yes"])
-            if not all(isinstance(word, str) for word in words):
-                # YAML 1.1 turns a bare `yes`/`no`/`on` into a boolean; stringifying it would
-                # quietly make the gate wait for "true".
-                raise ValueError(f"cycle {cycle.key}: `reply.accept` must be quoted strings, "
-                                 f"got {words!r}")
-            accept = {word.lower() for word in words}
-            return self._find_reply(signal, cycle, max(0, since - slack), expected, accept)
-
         for ts, body in self._source.candidates(signal, max(0, since - slack)):
             if any(body.get(field) != value for field, value in where.items()):
                 continue
@@ -169,61 +134,6 @@ class SignalFinder:
             return found
         return None
 
-
-    def _find_reply(self, signal: dict, cycle: Cycle, since: int, subject: str,
-                    accept: set[str]) -> dict | None:
-        # The subject goes into the search, not just the filter: `in:sent` alone would page
-        # through every mail sent since the request and could push the reply past `limit`.
-        query = {**signal, "q": " ".join(filter(None, [
-            signal.get("q"), f'subject:"{subject.replace(chr(34), "")}"']))}
-        candidates = self._source.candidates(query, since)
-
-        # The mail we sent: the newest non-SENT message per thread. Newest, because a re-sent
-        # request starts a fresh thread and the reply is in whichever one was answered.
-        originals: dict[str, str] = {}
-        for _, body in candidates:
-            if "SENT" not in body.get("labels", []) and body.get("gmail_thread_id"):
-                originals[body["gmail_thread_id"]] = body.get("upstream_id")
-
-        for ts, body in candidates:
-            if "SENT" not in body.get("labels", []):
-                continue
-            if _strip_reply_prefixes(body.get("subject", "")) != subject:
-                continue
-            answer = _first_word(body.get("snippet", ""))
-            if answer not in accept:
-                logger.info("cycle %s: reply at %s answers %r, not %s; still waiting",
-                            cycle.key, ts, answer, sorted(accept))
-                continue
-            logger.info("cycle %s: approved by reply at %s", cycle.key, ts)
-            thread = body.get("gmail_thread_id")
-            # Up to and including the approving mail, oldest first (`candidates` is sorted).
-            # Anything sent AFTER a yes belongs to whatever conversation follows, not to the
-            # approval this milestone records.
-            replies = [
-                {"upstream_id": b.get("upstream_id"), "body": b.get("body") or ""}
-                for t, b in candidates
-                if "SENT" in b.get("labels", []) and t <= ts
-                and (b.get("gmail_thread_id") == thread if thread else b is body)
-            ]
-            return {"matched": signal.get("source", "signal"), "matched_at": ts,
-                    "answer": answer, "evidence": body,
-                    "thread_replies": replies,
-                    "replied_to": originals.get(thread)}
-        return None
-
-
-_REPLY_PREFIX = re.compile(r"^\s*((re|fwd?|aw|wg)\s*:\s*)+", re.IGNORECASE)
-
-
-def _strip_reply_prefixes(subject: str) -> str:
-    return _REPLY_PREFIX.sub("", subject).strip()
-
-
-def _first_word(text: str) -> str:
-    """`Yes!`, `yes.`, `YES, go ahead` all read as `yes`."""
-    match = re.match(r"\s*([^\W_]+)", text)
-    return match.group(1).lower() if match else ""
 
 
 def _mention_variants(value) -> list[str]:
@@ -272,3 +182,67 @@ class NeonEvents:
 
     def candidates(self, signal: dict, since: int) -> list[tuple[int, dict]]:
         return self._source.signals(signal["event"], since)
+
+
+class AnswerStore(Protocol):
+    """The owner's recorded answers for one cycle, oldest first. Read-only on this side."""
+
+    def answers(self, cycle_key: str) -> list: ...
+
+
+APPROVALS = (FIGURES_APPROVED, PDF_APPROVED)
+
+
+class OwnerAnswerFinder:
+    """Satisfies a gate when the owner's approval of it has been recorded (`source: owner_answer`).
+
+    The invoice's two gates since 2026-12-31. The owner answers the agent in the invoice topic;
+    the agent records the answer through a tool (`agent_tools/invoice.py`), which refuses unless
+    that cycle is waiting at that gate; this finds the row.
+
+        signal:
+          source: owner_answer
+          answer: figures_approved      # or pdf_approved
+
+    **Tied by `cycle_key`, never by time.** `since` is not used: an answer names the cycle it
+    is about, so two invoices open at once cannot close each other's gate, and no slack window
+    has to be guessed. The milestone is stamped with the ANSWER's time (`EVIDENCE_TIME_KEY`),
+    not the pass that noticed it.
+
+    **No interpretation.** Whether "ok go" meant yes was the agent's reading, made in the
+    conversation and committed by calling the tool. This compares a `kind` for equality.
+
+    A figures approval carries `owner_lines` — the lines the owner added and did not withdraw,
+    as they stood at the approval. Fetching is this side's job, so they are collected here and
+    `lines.from_answers` reads them off the milestone instead of asking the store again; and the
+    milestone then says what was approved, not only that something was. NOT under `lines`:
+    `compute.total` sums every `lines` it finds, and `manual_lines` is the stage that
+    contributes these.
+    """
+
+    def __init__(self, store: AnswerStore):
+        self._store = store
+
+    def find(self, signal: dict, cycle: Cycle, since: int,
+             milestones: dict[str, Milestone] | None = None) -> dict | None:
+        kind = signal.get("answer")
+        if kind not in APPROVALS:
+            # A definition error, and loud: a gate waiting for an answer nobody can record
+            # would wait forever and look exactly like an owner who has not replied.
+            raise ValueError(f"cycle {cycle.key}: an `owner_answer` signal needs `answer` to "
+                             f"be one of {list(APPROVALS)}, got {kind!r}")
+        # Errors propagate: an unreachable store must not read as "not answered yet".
+        answers = self._store.answers(cycle.key)
+        approval = first(answers, kind)
+        if approval is None:
+            return None
+
+        logger.info("cycle %s: %s recorded at %s (answer %s)",
+                    cycle.key, kind, approval.recorded_at, approval.id)
+        found = {"matched": signal.get("source", "owner_answer"),
+                 EVIDENCE_TIME_KEY: approval.recorded_at,
+                 "answer": kind, "answer_id": approval.id}
+        if kind == FIGURES_APPROVED:
+            found["owner_lines"] = [{"id": line.id, **line.as_line().as_payload()}
+                                    for line in standing_lines(answers, until=approval)]
+        return found

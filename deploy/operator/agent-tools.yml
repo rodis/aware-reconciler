@@ -8,7 +8,7 @@
 # - A separate Deployment, not a container in the operator pod: a crash or restart of either
 #   leaves the other running.
 # - Secrets by `secretKeyRef`, one line each, NOT `envFrom`. `reconciler-credentials` also holds
-#   the MySQL DSN and the relay token; this pod gets what its tools need and no more.
+#   the operator's MySQL DSN and the relay token; this pod gets what its tools need and no more.
 #   ADDING A SERVICE'S TOOLS: one `secretKeyRef` per secret it reads, below, `optional: true`.
 # - No service-account token. The pod never talks to the Kubernetes API: a tool's config is the
 #   operator's own object, mounted as a file.
@@ -75,6 +75,17 @@ spec:
               valueFrom:
                 secretKeyRef:
                   {name: reconciler-credentials, key: CLEANING_SPREADSHEET_ID, optional: true}
+            # The invoice's (agent_tools/invoice.py). Its OWN MySQL user, not the operator's:
+            # SELECT on `cycles` and `milestones`, SELECT and INSERT on `owner_answers`, and
+            # nothing else (owner, 2026-12-31). The operator's DSN (MYSQL_DATABASE_URL, in the
+            # same Secret) can rewrite every milestone and must never be referenced here.
+            - name: AGENT_TOOLS_MYSQL_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  {name: reconciler-credentials, key: AGENT_TOOLS_MYSQL_DATABASE_URL, optional: true}
+            # Where the MySQL server's CA is mounted: config beside its volume, never in the
+            # DSN — the same split, for the same reason, as on the operator.
+            - {name: MYSQL_SSL_CA, value: /etc/ssl/mysql/mysql-ca.pem}
             # The SAME object the operator runs, mounted from the ConfigMap generated in
             # deploy/kustomization.yml. Its content-hashed name rolls this pod when the spec
             # changes.
@@ -86,6 +97,8 @@ spec:
             - name: cleaning-timesheet-object
               mountPath: /etc/agent-tools/cleaning-timesheet
               readOnly: true
+            # The CA the operator already uses. Public: a CA certificate carries no key.
+            - {name: mysql-ca, mountPath: /etc/ssl/mysql, readOnly: true}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -97,6 +110,9 @@ spec:
         - name: cleaning-timesheet-object
           configMap:
             name: cleaningtimesheet-home
+        - name: mysql-ca
+          configMap:
+            name: reconciler-mysql-ca
 ---
 apiVersion: v1
 kind: Service

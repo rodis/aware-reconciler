@@ -21,24 +21,19 @@ from reconciler.adapters.craftmypdf import CraftMyPdf
 from reconciler.adapters.gateway import DryRunMilestones, GatewayMilestones
 from reconciler.adapters.gmail import N8nGmailMetadataQuery, N8nGmailQuery
 from reconciler.adapters.llm import N8nGeminiRelay
-from reconciler.adapters.mail import (
-    ConsoleMailer,
-    FileMailer,
-    N8nRelayMailer,
-    SmtpMailer,
-)
 from reconciler.adapters.ingest import DryRunEvents, GatewayEvents
 from reconciler.adapters.labels import N8nLabelRelay
 from reconciler.adapters.trash import N8nTrashRelay
 from reconciler.actions.mailbox import ConsoleLabelRemover
 from reconciler.adapters.mysql import MysqlMilestones, MysqlTasks, MysqlWriter
+from reconciler.adapters.owner_answers import MysqlOwnerAnswers
 from reconciler.adapters.neon import NeonMilestones, NeonTasks
 from reconciler.adapters.sheets import ENV_KEY, ENV_SPREADSHEET, GoogleSheets
 from reconciler.core import Cycle, Milestone, MilestoneStore, Outcome, reconcile
 from reconciler.definition import GENESIS_STAGE, ProcessDefinition, load_definitions
 from reconciler import purge, schedule, tasks, timesheet
 from reconciler.tasks import TASK_INGEST_APP
-from reconciler.finder import SignalFinder
+from reconciler.finder import OwnerAnswerFinder, SignalFinder
 from reconciler.recording import (
     DryRunWriter,
     StoreBackedEvents,
@@ -70,7 +65,6 @@ class RunOptions:
     """How a run should behave, independent of what it is running."""
 
     dry_run: bool = False
-    mail_to_file: str | None = None
     processes_dir: pathlib.Path = DEFAULT_PROCESSES_DIR
 
 
@@ -83,43 +77,12 @@ def definition_named(name: str, processes_dir: pathlib.Path) -> ProcessDefinitio
 
 # --- wiring ---------------------------------------------------------------------------------
 
-def mailer_for(options: RunOptions):
-    """Pick a transport: file > console(dry-run) > n8n relay > SMTP.
-
-    The relay is the normal path — it keeps the SMTP credential in n8n's store rather than in
-    this repo. Direct SMTP stays available for local-only testing, and is only reached when no
-    relay is configured.
-    """
-    if options.mail_to_file:
-        return FileMailer(pathlib.Path(options.mail_to_file))
-    if options.dry_run:
-        return ConsoleMailer()
-    if os.environ.get("MAIL_RELAY_URL"):
-        return N8nRelayMailer(
-            url=os.environ["MAIL_RELAY_URL"],
-            token=os.environ["MAIL_RELAY_TOKEN"],
-            header=os.environ.get("MAIL_RELAY_HEADER", "X-Relay-Token"),
-            recipient=os.environ["MAIL_TO"],
-            sender=os.environ.get("MAIL_FROM"),
-        )
-    if os.environ.get("SMTP_HOST"):
-        return SmtpMailer(
-            host=os.environ["SMTP_HOST"],
-            port=int(os.environ.get("SMTP_PORT", 587)),
-            username=os.environ["SMTP_USERNAME"],
-            password=os.environ["SMTP_PASSWORD"],
-            sender=os.environ["SMTP_SENDER"],
-            recipient=os.environ["MAIL_TO"],
-        )
-    return ConsoleMailer()
-
-
 def agent_for(options: RunOptions):
     """The counterparty's inbound webhook; a console one in a dry run.
 
-    None when `AGENT_WEBHOOK_URL` is unset, and `agent.notify` then raises when a cycle reaches
-    it — the same loud stop as a missing mailer. A process whose completion is announced to
-    nobody is worse than one that fails here, because the first kind is invisible.
+    None when `AGENT_WEBHOOK_URL` is unset, and an action that needs it then raises when a
+    cycle reaches it — a loud stop. A process whose question is put to nobody is worse than one
+    that fails here, because the first kind is invisible.
     """
     if options.dry_run:
         return ConsoleAgent()
@@ -130,12 +93,11 @@ def agent_for(options: RunOptions):
 
 
 def services_for(options: RunOptions) -> Services:
-    # No `extras` service: manual lines are typed into the approval reply and read off the
-    # gate's own milestone by `lines.from_reply`, so there is nothing to wire (ADR 0012's
-    # open question 8, closed 2026-12-08).
+    # No mailer and no `extras` service. The process says everything it says to the owner
+    # through the agent's routes, and manual lines are read off the gate's own milestone by
+    # `lines.from_answers`.
     key = os.environ.get("CRAFTMYPDF_API_KEY")
-    return Services(mailer=mailer_for(options),
-                    pdf=CraftMyPdf(api_key=key) if key else None,
+    return Services(pdf=CraftMyPdf(api_key=key) if key else None,
                     labels=label_relay_for(options),
                     agent=agent_for(options))
 
@@ -144,7 +106,7 @@ def label_relay_for(options: RunOptions):
     """The relay `gmail.archive` takes labels off with; a console one in a dry run.
 
     None when `GMAIL_LABEL_URL` is unset, and the action then raises when a cycle reaches it —
-    the same loud stop as a missing mailer, never a silent skip that looks like progress.
+    a loud stop, never a silent skip that looks like progress.
     """
     if options.dry_run:
         return ConsoleLabelRemover()
@@ -258,27 +220,36 @@ def task_store() -> tasks.OpenTaskStore:
 def finders() -> dict:
     """Finders by signal `source`.
 
-    Both read the same Gmail mailbox through the same n8n question — asked at decision time, so
-    every loop stays on this side and an unreachable n8n raises instead of looking like
-    "nothing labelled yet". They differ only in what settles the match:
-
-    - `gmail`    — a label somebody applied. The label IS the decision; nothing to interpret.
-    - `classify` — the same candidates, plus a reading, for the one distinction a label cannot
+    - `owner_answer` — an approval the owner gave the agent, recorded in the store
+      (`OwnerAnswerFinder`). Wired only when the store is MySQL: the answers live in its
+      `owner_answers` table and nowhere else.
+    - `gmail`    — a mail matched by deterministic filters alone.
+    - `classify` — the same candidates, plus a reading, for the one distinction a filter cannot
       carry (a payment *sent* vs the same payment *completed*).
 
-    An unwired `classify` is left absent rather than degraded to `gmail`: `world.find` then
-    raises `NotYetImplemented` naming the source, which is the loud stop. Silently falling back
-    would match the first Tipalti mail mentioning the invoice and record the wrong step.
+    The two mail finders read the same mailbox through the same n8n question — asked at
+    decision time, so every loop stays on this side and an unreachable n8n raises instead of
+    looking like "nothing arrived yet".
+
+    An unwired source is left absent rather than degraded: `world.find` then raises
+    `NotYetImplemented` naming the source, which is the loud stop. Silently falling back from
+    `classify` to `gmail` would match the first Tipalti mail mentioning the invoice and record
+    the wrong step.
     """
+    built: dict = {}
+    if _store_choice() == STORE_MYSQL and os.environ.get(_DSN_VAR[STORE_MYSQL]):
+        built["owner_answer"] = OwnerAnswerFinder(MysqlOwnerAnswers(
+            os.environ[_DSN_VAR[STORE_MYSQL]], ssl_ca=_mysql_ssl_ca()))
+
     url = os.environ.get("GMAIL_QUERY_URL")
     if not url:
-        return {}
+        return built
     query = N8nGmailQuery(
         url=url,
         token=os.environ["MAIL_RELAY_TOKEN"],
         header=os.environ.get("MAIL_RELAY_HEADER", "X-Relay-Token"),
     )
-    built = {"gmail": SignalFinder(query)}
+    built["gmail"] = SignalFinder(query)
 
     if os.environ.get("LLM_RELAY_URL"):
         built["classify"] = SignalFinder(query, classifier=N8nGeminiRelay(
@@ -619,8 +590,8 @@ def walk_fresh(process: str, cycle: Cycle, *,
 
     The preview path, and the reason it exists separately from `advance`: a just-opened cycle
     has nothing in Neon to read, so walking it needs **no database at all**. That is most of
-    the value of `--dry-run` — seeing exactly what the approval mail would say, with no
-    credentials beyond the ones the mail itself needs.
+    the value of `--dry-run` — seeing exactly what the figures message would say, with no
+    credentials at all.
     """
     options = options or RunOptions()
     definition = definition_named(process, options.processes_dir)

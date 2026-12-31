@@ -30,59 +30,58 @@ stages:
       hours_per_day: 8
 
   # Its own stage, not bookkeeping: without a recorded `approval_requested` the reconciler
-  # re-sends this email every single day until answered.
+  # asks again on every pass until it is answered.
+  #
+  # Since 2026-12-31 the figures go to the invoice's own Telegram topic, not to a mailbox: the
+  # action posts to the agent's `invoice-figures` route, which delivers a FIXED template with
+  # no model run (an amount the system computed is never composed by the agent). The stage and
+  # action names are unchanged on purpose — a renamed stage is re-run on every completed cycle.
+  #
   # `currency` is stated on EVERY money-rendering stage, not just the ones that compute a
   # total. It was missing here and on `invoice_emailed`, and the default in
-  # `actions/notify.py` is EUR — so the approval mail a human reads showed "EUR 16,128.00"
-  # while the PDF said USD. Same digits, different symbol, on the one document whose entire
+  # `actions/notify.py` is EUR — so the figures a human reads showed "EUR 16,128.00"
+  # while the PDF said USD. Same digits, different symbol, on the one message whose entire
   # job is to be checked by a person before the invoice is real.
   - name: approval_requested
     kind: act
     after: [computed_lines]
     action: notify.approval_request
     config:
+      route: invoice-figures
       currency: USD
 
-  # GATE ①. Approval is a REPLY to the approval mail whose first word is "yes" — a plain word
-  # comparison, so no interpretation is involved. (Until 2026-11-14 it was a Gmail label;
-  # replying works from any client and leaves room for answering with more than a yes.)
-  # The reconciler ASKS Gmail (through n8n) at decision time rather than waiting to be told,
-  # so an unreachable n8n raises instead of looking exactly like "not approved yet".
+  # GATE ①. The owner answers the agent in the invoice topic, in plain words; the agent adds
+  # each expense or bonus as a line through a tool, and records the approval through another
+  # only on a clear yes (`agent_tools/invoice.py`). This gate finds that recorded approval.
+  # (A Gmail label until 2026-11-14, a reply to the approval mail until 2026-12-31.)
   #
-  # `correlate_on: subject` ties the reply to THIS cycle — `approval_requested` recorded the
-  # subject it sent, and the reply's subject is that one behind `Re:` — so two invoices open at
-  # once (a monthly and a bonus) can never satisfy each other's gate. Only a mail carrying
-  # Gmail's SENT label counts: the request arrives from the relay's sender, so SENT can only be
-  # your answer. Any other first word (a "no", a question) is logged and the gate stays open.
+  # Tied to THIS cycle by `cycle_key`, not by time and not by a subject line: every answer
+  # names the cycle it is about and the tool refuses one for a cycle that is not waiting here,
+  # so two invoices open at once (a monthly and a bonus) can never satisfy each other's gate.
+  # The reconciler ASKS the store at decision time, so an unreachable store raises instead of
+  # looking exactly like "not approved yet". The agent never writes a milestone: this stage is
+  # recorded by the reconciler, stamped with the answer's time.
   - name: data_approved
     kind: await
     after: [approval_requested]
     signal:
-      source: gmail
-      correlate_on: subject
-      reply:
-        # QUOTED: YAML 1.1 reads a bare `yes` as boolean true (the `on` trap again), and the
-        # gate would then wait for a reply starting with "true".
-        accept: ["yes"]
-      slack_seconds: 900
+      source: owner_answer
+      answer: figures_approved
 
-  # AFTER gate ① on purpose — and since 2026-12-08 literally MADE of it: the expenses are
-  # typed into the replies the gate matched, so there is no second place to keep in sync. The
-  # prior art read an n8n Data Table seconds after the run started, so it had to be filled in
-  # before you had seen the draft, and its per-month name is what silently emptied it.
+  # AFTER gate ① on purpose — and MADE of it: the lines are the ones the owner added in the
+  # topic and did not withdraw, as they stood when the figures were approved, and the gate's
+  # milestone carries them. The prior art read an n8n Data Table seconds after the run started,
+  # so it had to be filled in before you had seen the draft, and its per-month name is what
+  # silently emptied it.
   #
-  # The STAGE NAME stays `manual_lines` although its action changed. Renaming it would leave
-  # every completed cycle missing a stage it never recorded, and the next pass would find that
-  # stage ready and re-run it on all of them.
+  # The STAGE NAME stays `manual_lines` although its action changed (twice). Renaming it would
+  # leave every completed cycle missing a stage it never recorded, and the next pass would find
+  # that stage ready and re-run it on all of them.
   - name: manual_lines
     kind: act
     after: [data_approved]
-    action: lines.from_reply
+    action: lines.from_answers
     config:
-      # Whose replies to read: every reply in that thread up to and including the "yes", so a
-      # "no" carrying an Expenses block still counts. The GATE is unchanged — a reply that is
-      # not a yes leaves it open exactly as before; this only says which mails are read once
-      # it closes.
       evidence_of: data_approved
 
   - name: total_computed
@@ -113,28 +112,29 @@ stages:
       date_format: "%A, %-d %B %Y"      # Friday, 31 July 2026
       month_format: "%B %Y"             # July 2026
 
-  # ② the rendered PDF, mailed back for a second look. A wrong total caught here is a void
-  # and a re-run, never an amendment — which is why no stage below needs a correction path.
+  # ② the rendered PDF, back to the owner for a second look: its link and the total, posted to
+  # the agent's `invoice-pdf` route and delivered into the invoice topic by a fixed template.
+  # The link is CraftMyPDF's and expires 7 days after rendering. A wrong total caught here is a
+  # void and a re-run, never an amendment — which is why no stage below needs a correction
+  # path. The name still says `emailed`; see `approval_requested` for why it stays.
   - name: invoice_emailed
     kind: act
     after: [invoice_generated]
     action: notify.invoice_ready
     config:
+      route: invoice-pdf
       currency: USD
 
-  # GATE ②. Same mechanism, different subject, so a reply to gate ①'s mail cannot close it.
-  # Closing this means "the PDF is right, I am submitting it": submission itself is manual
+  # GATE ②. Same mechanism, a different answer, so the approval of the figures cannot close
+  # it. Closing this means "the PDF is right, I am submitting it": submission itself is manual
   # today and nothing observes it. When it is automated, an `invoice_submitted` act stage
   # slots in here — a YAML change, no code.
   - name: invoice_approved
     kind: await
     after: [invoice_emailed]
     signal:
-      source: gmail
-      correlate_on: subject
-      reply:
-        accept: ["yes"]
-      slack_seconds: 900
+      source: owner_answer
+      answer: pdf_approved
 
   # The two payment mails are ~3 HOURS apart (observed 2026-07-15: submitted 15:17, processed
   # 18:12) — well inside one daily run, so a single run will see both already sitting in the
@@ -225,23 +225,15 @@ stages:
 
   # --- housekeeping: archive each mail once the process has moved past it ------------------
   #
-  # `gmail.archive` takes INBOX off the mail a gate matched. For the two reply gates that is
-  # the mail you answered (`replied_to`), not your reply, which is in Sent and has no INBOX.
+  # `gmail.archive` takes INBOX off the mail a gate matched. Only DreamHost's two payment
+  # notices are left: the two mails this process used to send the owner (the approval request
+  # and the PDF) are topic messages since 2026-12-31, so there is nothing of them to archive
+  # and their two stages (`approval_mail_archived`, `invoice_mail_archived`) are gone.
   #
   # LAST in the file on purpose, though each depends only on its own gate. A pass walks stages
   # in file order and an `act` that raises ends the pass, so housekeeping placed here can never
   # stop the invoice itself: by the time the label relay is called, every stage that was ready
   # has already run.
-  #
-  # The PDF mail is the exception in timing, not in mechanism: it stays in the inbox until
-  # payment_processed, because it is the one worth having in view until the money has landed.
-  - name: approval_mail_archived
-    kind: act
-    after: [data_approved]
-    action: gmail.archive
-    config:
-      evidence_of: data_approved
-
   - name: payment_submitted_mail_archived
     kind: act
     after: [payment_submitted]
@@ -255,11 +247,3 @@ stages:
     action: gmail.archive
     config:
       evidence_of: payment_processed
-
-  - name: invoice_mail_archived
-    kind: act
-    after: [payment_processed]
-    action: gmail.archive
-    config:
-      evidence_of: invoice_approved
-

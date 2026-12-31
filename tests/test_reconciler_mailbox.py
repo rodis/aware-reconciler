@@ -81,26 +81,24 @@ def _invoice():
     return load_definitions(PROCESSES_DIR)[0]
 
 
-def test_every_mail_the_invoice_waits_on_is_archived_after_its_stage():
-    invoice = _invoice()
-    awaits = {s.name for s in invoice.stages if s.kind == "await"}
-    archived = {s.config["evidence_of"]: s for s in invoice.stages if s.action == "gmail.archive"}
-    assert set(archived) == awaits
-    # The approval mail goes when its gate closes; the PDF mail is held until the money lands.
-    assert archived["data_approved"].after == ["data_approved"]
-    assert archived["invoice_approved"].after == ["payment_processed"]
+def test_only_the_payment_mails_are_archived_each_after_its_own_stage():
+    """The two approval gates are answered in the agent's topic and leave no mail behind."""
+    archived = {s.config["evidence_of"]: s.after for s in _invoice().stages
+                if s.action == "gmail.archive"}
+    assert archived == {"payment_submitted": ["payment_submitted"],
+                        "payment_processed": ["payment_processed"]}
 
 
-def test_reply_gates_archive_the_mail_that_was_answered_not_the_reply():
-    """A reply sits in Sent with no INBOX; the mail in the inbox is the one it answered."""
+def test_a_gate_closed_by_an_answer_has_no_mail_and_archives_nothing():
+    """What an `owner_answer` milestone looks like to this action: no evidence mail at all."""
     relay = FakeRelay()
     cycle = Cycle(key="k", process="dreamhost_invoice", user_id="u", opened_at=1)
     ctx = ActionContext(cycle=cycle, config={"evidence_of": "data_approved"},
                         services=Services(labels=relay), milestones={
                             "data_approved": Milestone("data_approved", 2, {
-                                "replied_to": "original", "evidence": {"upstream_id": "reply"}})})
-    build_action("gmail.archive")(ctx)
-    assert relay.calls == [("original", "INBOX")]
+                                "matched": "owner_answer", "answer": "figures_approved"})})
+    assert build_action("gmail.archive")(ctx)["message_id"] is None
+    assert relay.calls == []
 
 
 def test_housekeeping_comes_after_every_invoice_stage():
@@ -112,9 +110,9 @@ def test_housekeeping_comes_after_every_invoice_stage():
 # --- through core + world, the path a real pass takes -------------------------------------
 
 def test_each_archive_stage_archives_its_own_mail_in_a_real_pass():
-    """Regression, 2026-11-14: `RealWorld` looked config up by ACTION, so all four
-    `gmail.archive` stages ran with the first one's config and archived the approval mail
-    four times. Calling the action directly (the tests above) could not see that."""
+    """Regression, 2026-11-14: `RealWorld` looked config up by ACTION, so every
+    `gmail.archive` stage ran with the first one's config and archived one mail several
+    times over. Calling the action directly (the tests above) could not see that."""
     from reconciler.adapters.gateway import DryRunMilestones
     from reconciler.core import reconcile
     from reconciler.world import RealWorld
@@ -123,14 +121,11 @@ def test_each_archive_stage_archives_its_own_mail_in_a_real_pass():
     relay = FakeRelay()
     world = RealWorld(invoice, sink=DryRunMilestones(invoice), services=Services(labels=relay))
     cycle = Cycle(key="dh_invoice_2026_011", process=invoice.name, user_id="u", opened_at=1)
-    ids = {"data_approved": "approval", "invoice_approved": "pdf",
-           "payment_submitted": "submitted", "payment_processed": "processed"}
-    # Every invoice stage already recorded, as on the four complete cycles at deploy time.
+    ids = {"payment_submitted": "submitted", "payment_processed": "processed"}
+    # Every invoice stage already recorded, as on a complete cycle.
     done = {s.name: Milestone(s.name, 10, {"evidence": {"upstream_id": ids.get(s.name)}})
             for s in invoice.stages if s.action != "gmail.archive"}
 
     reconcile(invoice, cycle, done, world)
 
-    assert sorted(relay.calls) == sorted([
-        ("approval", "INBOX"), ("submitted", "INBOX"), ("processed", "INBOX"), ("pdf", "INBOX"),
-    ])
+    assert sorted(relay.calls) == [("processed", "INBOX"), ("submitted", "INBOX")]

@@ -29,6 +29,11 @@ from reconciler.agent_tools.registry import Refusal, Registry, Unavailable
 from reconciler.agent_tools.server import handle, http_server
 from timesheet_fakes import FakeSheet, spec, year_tab, zurich
 
+# Every tool the service lists, in `entrypoint` order: one service after another.
+ALL_TOOLS = ["get_cleaning_timesheet", "record_cleaning_hours", "record_cleaning_payment",
+             "get_open_invoices", "add_invoice_line", "withdraw_invoice_line",
+             "approve_invoice_figures", "approve_invoice_pdf"]
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 TOKEN = "t0ken-" + "x" * 34                       # 40 characters
 DEC = {"2026-12-14": 3, "2026-12-15": 0, "2026-12-21": "", "2026-12-22": ""}
@@ -253,8 +258,7 @@ def test_initialize_list_and_both_tools_give_over_http_what_stdio_gives(service)
     assert twin_sheet.written == sheet.written
 
     assert over_http[0]["result"]["serverInfo"]["name"] == "reconciler-agent-tools"
-    assert [t["name"] for t in over_http[1]["result"]["tools"]] == [
-        "get_cleaning_timesheet", "record_cleaning_hours", "record_cleaning_payment"]
+    assert [t["name"] for t in over_http[1]["result"]["tools"]] == ALL_TOOLS
     assert json.loads(over_http[3]["result"]["content"][0]["text"]) == {
         "recorded": {"date": "2026-12-22", "hours": 3.5}}
 
@@ -414,8 +418,7 @@ def test_the_real_timesheet_tools_list_and_answer_unavailable_without_their_secr
     monkeypatch.setenv("CLEANING_SPREADSHEET_ID", "x")
     with listening(TOOLS) as port:
         _, _, text = request(port, "POST", "/mcp", rpc("tools/list"))
-        assert [t["name"] for t in json.loads(text)["result"]["tools"]] == [
-            "get_cleaning_timesheet", "record_cleaning_hours", "record_cleaning_payment"]
+        assert [t["name"] for t in json.loads(text)["result"]["tools"]] == ALL_TOOLS
         for message in (call("get_cleaning_timesheet", {}), RECORD):
             status, _, text = request(port, "POST", "/mcp", message)
             result = json.loads(text)["result"]
@@ -482,14 +485,14 @@ def test_importing_the_server_loads_no_service_and_registers_nothing():
     done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
                           env={"PYTHONPATH": str(ROOT / "src"), "PATH": ""})
     assert done.returncode == 0, done.stderr
-    assert done.stdout.strip() == "get_cleaning_timesheet,record_cleaning_hours,record_cleaning_payment"
+    assert done.stdout.strip() == ",".join(ALL_TOOLS)
 
 
 def test_the_entrypoint_is_one_explicit_import_per_service():
     package = ROOT / "src/reconciler/agent_tools"
     services = sorted(p.stem for p in package.glob("*.py")
                       if p.stem not in ("__init__", "registry", "server", "entrypoint"))
-    assert services == ["cleaning_timesheet"]
+    assert services == ["cleaning_timesheet", "invoice"]
     imported = _imports(package / "entrypoint.py")
     for service in services:
         assert f"reconciler.agent_tools.{service}" in imported, f"{service} is not registered"
@@ -539,10 +542,16 @@ def test_secrets_by_key_one_line_each_and_no_env_from():
                if "valueFrom" in e}
     assert {name: (ref["name"], ref["key"]) for name, ref in secrets.items()} == {
         name: ("reconciler-credentials", name)
-        for name in ("GOOGLE_SHEETS_SA_JSON", "CLEANING_SPREADSHEET_ID", "AGENT_TOOLS_TOKEN")}
+        for name in ("GOOGLE_SHEETS_SA_JSON", "CLEANING_SPREADSHEET_ID", "AGENT_TOOLS_TOKEN",
+                     "AGENT_TOOLS_MYSQL_DATABASE_URL")}
     # The names the manifest sets are the names the code reads.
     from reconciler.adapters import sheets
-    assert {sheets.ENV_KEY, sheets.ENV_SPREADSHEET, agent_server.ENV_TOKEN} == set(secrets)
+    from reconciler.agent_tools import invoice
+    assert {sheets.ENV_KEY, sheets.ENV_SPREADSHEET, agent_server.ENV_TOKEN,
+            invoice.ENV_DSN} == set(secrets)
+    # The operator's own DSN can rewrite every milestone: it is in the same Secret and must
+    # never be handed to this pod.
+    assert "MYSQL_DATABASE_URL" not in ENV
     # And no secret is ever written into the manifest itself.
     assert all("value" not in ENV[name] for name in secrets)
 
@@ -578,9 +587,9 @@ def test_the_object_is_mounted_at_the_path_the_env_names():
     assert source == "operator/cleaningtimesheet-home.yml"
     assert source in KUSTOMIZATION["resources"]
 
-    (volume,) = POD["volumes"]
+    (volume,) = [v for v in POD["volumes"] if v["name"] == "cleaning-timesheet-object"]
     assert volume["configMap"]["name"] == generator["name"]
-    (mount,) = CONTAINER["volumeMounts"]
+    (mount,) = [m for m in CONTAINER["volumeMounts"] if m["name"] == volume["name"]]
     assert mount["name"] == volume["name"] and mount["readOnly"] is True
     assert ENV[cleaning_timesheet.ENV_OBJECT]["value"] == f"{mount['mountPath']}/{key}"
     # And what is mounted is something the server can load.
@@ -637,6 +646,33 @@ def test_the_rendered_kustomization_mounts_the_object_at_the_path_the_env_names(
     optional = {e["name"]: e["valueFrom"]["secretKeyRef"].get("optional", False)
                 for e in container["env"] if "valueFrom" in e}
     assert optional == {"AGENT_TOOLS_TOKEN": False, "GOOGLE_SHEETS_SA_JSON": True,
-                        "CLEANING_SPREADSHEET_ID": True}
+                        "CLEANING_SPREADSHEET_ID": True,
+                        "AGENT_TOOLS_MYSQL_DATABASE_URL": True}
+    # The invoice tools' CA: the operator's own ConfigMap, hashed and rewritten here too, at
+    # the path the env names.
+    ca = next(v for v in pod["volumes"] if v["name"] == "mysql-ca")["configMap"]["name"]
+    assert ca.startswith("reconciler-mysql-ca-")
+    ca_mount = next(m for m in container["volumeMounts"] if m["name"] == "mysql-ca")
+    ca_path = pathlib.PurePosixPath(env["MYSQL_SSL_CA"])
+    assert str(ca_path.parent) == ca_mount["mountPath"] and ca_mount["readOnly"] is True
+    assert ca_path.name in next(d for d in rendered if d["kind"] == "ConfigMap"
+                                and d["metadata"]["name"] == ca)["data"]
     # The image tag transformer reached this Deployment too.
     assert container["image"].startswith("ghcr.io/rodis/aware-reconciler:")
+
+
+def test_the_invoice_tools_get_the_mysql_ca_the_operator_uses():
+    """`connection_args` refuses to connect without a CA, so a pod with the DSN and no mounted
+    CA would answer "unavailable" on every invoice call. Same ConfigMap, same path, as the
+    operator's Deployment."""
+    operator = next(d for d in yaml.safe_load_all(
+        (ROOT / "deploy/operator/deployment.yml").read_text()) if d and d["kind"] == "Deployment")
+    theirs = operator["spec"]["template"]["spec"]
+    their_env = {e["name"]: e.get("value") for e in theirs["containers"][0]["env"]}
+
+    (volume,) = [v for v in POD["volumes"] if v["name"] == "mysql-ca"]
+    assert volume in theirs["volumes"]
+    (mount,) = [m for m in CONTAINER["volumeMounts"] if m["name"] == "mysql-ca"]
+    assert mount in theirs["containers"][0]["volumeMounts"]
+    assert ENV["MYSQL_SSL_CA"]["value"] == their_env["MYSQL_SSL_CA"]
+    assert ENV["MYSQL_SSL_CA"]["value"].startswith(mount["mountPath"] + "/")

@@ -2,8 +2,8 @@
 
 Driven against the REAL `processes/dreamhost_invoice.yml` rather than a toy definition, because
 the property worth pinning is the one a toy chain would hide: the invoice is a DAG with parallel
-branches (`approval_mail_archived` hangs off `data_approved`, not off the main line), so "what is
-this waiting on" is a set, not a next-step pointer.
+branches (`payment_submitted_mail_archived` hangs off `payment_submitted`, not off the main
+line), so "what is this waiting on" is a set, not a next-step pointer.
 """
 
 import io
@@ -77,12 +77,21 @@ def test_stage_report_splits_recorded_ready_and_blocked(invoice):
     assert recorded[-1] == "invoice_emailed"
     # The await the owner is actually sitting on.
     assert "invoice_approved" in ready
-    # The PARALLEL branch: archiving the approval mail depends on `data_approved`, which is
-    # recorded, so it is ready too. A chain-shaped reader would report only one of these.
-    assert "approval_mail_archived" in ready
+    # The only thing ready: since 2026-12-31 nothing hangs off the approval gates.
+    assert ready == ["invoice_approved"]
     # Downstream of an unrecorded await, and it says so rather than appearing ready.
     assert blocked["payment_submitted"] == ["invoice_approved"]
     assert not report["complete"]
+
+
+def test_stage_report_names_every_ready_branch_not_only_the_next_step(invoice):
+    """The PARALLEL branch: once `payment_submitted` is recorded, both the next await and the
+    archiving of that mail are ready. A chain-shaped reader would report only one of them."""
+    recorded = _emailed(invoice)
+    for i, name in enumerate(("invoice_approved", "payment_submitted")):
+        recorded[name] = Milestone(stage=name, timestamp=1764001000 + i, payload={})
+    ready = {r["stage"] for r in stage_report(invoice, recorded)["waiting_on"]}
+    assert ready == {"payment_processed", "payment_submitted_mail_archived"}
 
 
 def test_stage_report_is_complete_only_when_nothing_remains(invoice):

@@ -102,7 +102,7 @@ class DryRunMilestones:
     """Records nothing; keeps what it was asked to record.
 
     Not a test double — the CLI's `--dry-run` uses it so a cycle can be walked end to end,
-    and the mail it would send rendered, without writing a single event into history. A
+    and the message it would post shown, without writing a single event into history. A
     process's first run is exactly when you want to look before committing.
     """
 

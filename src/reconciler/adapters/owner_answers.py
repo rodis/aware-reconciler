@@ -14,7 +14,8 @@ from __future__ import annotations
 import logging
 from decimal import Decimal
 
-from reconciler.adapters.mysql import _Reader
+from reconciler.adapters.mysql import _MILESTONES_SQL, _Reader
+from reconciler.core import Milestone
 from reconciler.owner_answers import Answer
 
 logger = logging.getLogger("reconciler.adapters.owner_answers")
@@ -32,6 +33,20 @@ _ADD_ANSWER_SQL = """
     INSERT INTO owner_answers (cycle_key, kind, recorded_at, description, amount, withdraws)
     VALUES (%(cycle_key)s, %(kind)s, %(recorded_at)s, %(description)s, %(amount)s,
             %(withdraws)s)
+"""
+
+
+# The cycles of one process that none of the given stages has been recorded for — "not finished
+# with the owner, and not voided". One query, so reading the open invoices does not cost a
+# connection per cycle the process has ever had.
+_UNFINISHED_SQL = """
+    SELECT cycle_key
+      FROM cycles
+     WHERE process = %(process)s
+       AND NOT EXISTS (SELECT 1 FROM milestones
+                        WHERE milestones.cycle_key = cycles.cycle_key
+                          AND milestones.stage IN %(stages)s)
+     ORDER BY opened_at
 """
 
 
@@ -73,3 +88,24 @@ class MysqlOwnerAnswerLog(MysqlOwnerAnswers):
         logger.info("recorded %s for %s (answer %d)", kind, cycle_key, row_id)
         return Answer(id=row_id, cycle_key=cycle_key, kind=kind, recorded_at=int(recorded_at),
                       description=description, amount=amount, withdraws=withdraws)
+
+
+class MysqlInvoiceDesk(MysqlOwnerAnswerLog):
+    """Everything the invoice tools need of the store, and all of it: read which cycles are
+    unfinished, read one cycle's milestones, read and append its answers.
+
+    Its own small reader rather than `MysqlMilestones`, which wants a loaded process definition
+    — the tools pod has no reason to parse one.
+    """
+
+    def unfinished(self, process: str, finished_by: tuple[str, ...]) -> list[str]:
+        rows = self._query(_UNFINISHED_SQL, {"process": process, "stages": tuple(finished_by)})
+        return [cycle_key for (cycle_key,) in rows]
+
+    def milestones(self, cycle_key: str) -> dict[str, Milestone]:
+        return {
+            stage: Milestone(stage=stage, timestamp=int(occurred_at),
+                             payload=self._json(payload))
+            for stage, occurred_at, payload
+            in self._query(_MILESTONES_SQL, {"cycle_key": cycle_key})
+        }

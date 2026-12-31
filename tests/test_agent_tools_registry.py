@@ -70,8 +70,9 @@ def test_a_duplicate_tool_name_fails_at_import(tmp_path, monkeypatch):
                                          "reconciler.agent_tools.cleaning_timesheet"):
         importlib.import_module("shadowing_tools")
     assert registry.DEFAULT.get("record_cleaning_hours") is held
-    assert registry.DEFAULT.names() == ["get_cleaning_timesheet", "record_cleaning_hours",
-                                        "record_cleaning_payment"]
+    assert registry.DEFAULT.names()[:3] == ["get_cleaning_timesheet", "record_cleaning_hours",
+                                            "record_cleaning_payment"]
+    assert len(registry.DEFAULT.names()) == len(set(registry.DEFAULT.names()))
 
 
 @pytest.mark.parametrize("name", ["", "x", "Record_Hours", "record-hours", "record hours",

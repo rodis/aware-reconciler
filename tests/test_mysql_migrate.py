@@ -170,5 +170,5 @@ def test_the_owner_answers_adapter_never_updates_or_deletes():
     statement here that needed UPDATE or DELETE would fail in production, on the owner's yes."""
     source = (ROOT / "src/reconciler/adapters/owner_answers.py").read_text()
     statements = re.findall(r'"""\s*\n\s*(SELECT|INSERT|UPDATE|DELETE|REPLACE)\b', source)
-    assert sorted(statements) == ["INSERT", "SELECT"]
+    assert set(statements) == {"INSERT", "SELECT"}
     assert "ON DUPLICATE KEY" not in source
