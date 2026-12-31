@@ -1,6 +1,6 @@
 """Adapters — the concrete edges of the process tier (ADR 0012).
 
-Everything here talks to something real: Neon, the ingest gateway, an SMTP server. Nothing
+Everything here talks to something real: Neon, MySQL, the ingest gateway, the agent's webhook. Nothing
 here is imported by `core`, `definition` or `money`, which is what keeps those testable with
 no dependencies at all.
 

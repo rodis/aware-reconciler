@@ -6,8 +6,8 @@ second `Process` object, never a second controller.
 
 Same two rules as the other controllers:
 
-- **Writes follow `spec.dryRun`, and a missing field means dry-run.** A process sends mail and
-  invoices, so an object that does not say `dryRun: false` only reports what it would open and do.
+- **Writes follow `spec.dryRun`, and a missing field means dry-run.** A process asks the owner
+  questions and renders invoices, so an object that does not say `dryRun: false` only reports what it would open and do.
 - **It never reads `.status` to decide.** Opening is idempotent by worked period against the store
   (`reconciler.schedule`) and advancing is a pure function of recorded milestones, so a missed
   pass is caught by the next and a repeated pass changes nothing.

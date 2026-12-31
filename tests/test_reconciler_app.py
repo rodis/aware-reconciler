@@ -21,7 +21,7 @@ import yaml
 from reconciler import app
 from reconciler.actions import Services
 from reconciler.adapters.gateway import DryRunMilestones
-from reconciler.core import Cycle, Status, reconcile
+from reconciler.core import Cycle, Milestone, Status, reconcile
 from reconciler.definition import load_definitions
 from reconciler.world import RealWorld
 
@@ -467,14 +467,6 @@ def test_a_sweep_cannot_outlive_the_gap_to_its_next_firing():
 
 # --- the whole path, on the real definition ---------------------------------------------------
 
-class _Mailbox:
-    def __init__(self):
-        self.sent = []
-
-    def send(self, *, subject, html, text):
-        self.sent.append(subject)
-
-
 class _Pdf:
     def __init__(self):
         self.data = None
@@ -505,74 +497,126 @@ class _Agent:
         self.told.append((route, body))
 
 
-class _Replies:
-    """Satisfies both reply gates and both payment classifications.
-
-    The approving reply is preceded by a "no" carrying the expenses — the interaction the
-    thread-wide read exists for, and the one a unit test cannot show end to end.
-    """
-
-    THREAD = [
-        {"upstream_id": "m0", "body": "no, add the flight\n\nExpenses\nFlight to Zurich | 420\n"},
-        {"upstream_id": "m1", "body": "yes"},
-    ]
+class _Payments:
+    """Satisfies both payment classifications, as DreamHost's two mails would."""
 
     def find(self, signal, cycle, since, milestones):
-        if signal.get("reply"):
-            return {"matched": "gmail", "matched_at": since + 1, "answer": "yes",
-                    "evidence": {"upstream_id": "m1"}, "replied_to": "o1",
-                    "thread_replies": self.THREAD}
         return {"matched": "classify", "matched_at": since + 1,
                 "evidence": {"upstream_id": "p1"}}
 
 
-def test_an_expense_typed_into_a_reply_reaches_the_rendered_invoice():
-    """Computed line -> approval mail -> a "no" carrying an Expenses block -> "yes" -> total
-    -> the payload CraftMyPDF is actually sent.
+def test_a_whole_invoice_in_the_topic_from_figures_to_complete_with_no_mailer():
+    """Figures posted -> a line added in the topic -> yes -> total -> the payload CraftMyPDF is
+    sent -> PDF link posted -> yes -> payment mails -> announced.
 
-    Every piece of this is unit-tested on its own; what this pins is that they are wired to
-    each other through the real `processes/dreamhost_invoice.yml`. The figures are November
-    2026's: 21 weekdays x 784 (98/h x 8h), the cycle sitting at gate ① as dh_invoice_2026_012.
+    Every piece is unit-tested on its own; what this pins is that they are wired to each other
+    through the real `processes/dreamhost_invoice.yml`: the reconciler and the agent's tools
+    run against ONE store and meet nowhere else. There is no mailer to wire — `Services` has no
+    such field — so a pass that tried to mail the owner could not.
+
+    The figures are November 2026's: 21 weekdays x 784 (98/h x 8h).
     """
+    from invoice_fakes import DeskSink, FakeDesk
+    from reconciler.agent_tools.invoice import Invoices
+    from reconciler.agent_tools.registry import Refusal
+    from reconciler.finder import OwnerAnswerFinder
+
     definition = _definition()
-    cycle = Cycle(key="dh_invoice_2026_012", process="dreamhost_invoice", user_id="rods",
-                  opened_at=1796113405,
+    key = "dh_invoice_2026_012"
+    cycle = Cycle(key=key, process="dreamhost_invoice", user_id="rods", opened_at=1796113405,
                   context={"invoice_number": 12,
                            "worked_period": {"start": "2026-11-01", "end": "2026-11-30"}})
-    pdf = _Pdf()
+    desk = FakeDesk()
+    desk.open_cycle(cycle)
+    tools = Invoices(desk, clock=lambda: 1796200000)
+    pdf, agent = _Pdf(), _Agent()
     world = RealWorld(
         definition,
-        sink=DryRunMilestones(definition),
-        services=Services(mailer=_Mailbox(), pdf=pdf, labels=_Labels(), agent=_Agent()),
-        finders={"gmail": _Replies(), "classify": _Replies()},
+        sink=DeskSink(desk, DryRunMilestones(definition)),
+        services=Services(pdf=pdf, labels=_Labels(), agent=agent),
+        finders={"owner_answer": OwnerAnswerFinder(desk), "classify": _Payments()},
     )
 
-    outcome = reconcile(definition, cycle, {}, world)
+    def a_pass():
+        return reconcile(definition, cycle, desk.milestones(key), world)
 
-    assert outcome.status is Status.COMPLETE
+    # Pass 1: the figures go to the topic, and the invoice waits at gate ①.
+    first = a_pass()
+    assert first.advanced == ["computed_lines", "approval_requested"]
+    assert first.waiting_on == ["data_approved"]
+    assert agent.told == [("invoice-figures", {
+        "cycle_key": key, "period": "2026-11-01 to 2026-11-30",
+        "lines": "Consulting, November 2026 — 21 days (168h): USD 16,464.00",
+        "subtotal": "USD 16,464.00"})]
+    # Asked once: a second pass with no answer says nothing more.
+    assert a_pass().advanced == [] and len(agent.told) == 1
+
+    # The owner, through the agent: an expense, a look at the result, then yes.
+    (waiting,) = tools.open()["open_invoices"]
+    assert waiting["waiting_for"] == "the figures to be approved"
+    assert tools.add_line(key, "Flight to Zurich", "420")["subtotal"] == "USD 16,884.00"
+    with pytest.raises(Refusal, match="waiting for its figures"):
+        tools.approve_pdf(key)                       # a yes to the figures is not this
+    tools.approve_figures(key)
+
+    # Pass 2: gate ① closes on the recorded answer, the invoice is rendered WITH the line, and
+    # the PDF's link goes to the topic. Gate ② waits.
+    second = a_pass()
+    assert second.advanced == ["data_approved", "manual_lines", "total_computed",
+                               "invoice_generated", "invoice_emailed"]
+    assert second.waiting_on == ["invoice_approved"]
+    assert desk.milestones(key)["data_approved"].timestamp == 1796200000   # the answer's time
     items = {item["name"]: item["value"] for item in pdf.data["items"]}
     assert items["Amount"] == "16,464.00"            # 21 x 784, the computed line
-    assert items["Flight to Zurich"] == "420.00"     # typed into the reply that said "no"
+    assert items["Flight to Zurich"] == "420.00"     # said in the topic, billed once
     assert items["VAT"] == "0.00"                    # appended by the renderer, never a line
     assert pdf.data["grand_total"] == "16,884.00"
+    assert len([i for i in pdf.data["items"] if i["name"] == "Flight to Zurich"]) == 1
+    assert agent.told[1] == ("invoice-pdf", {
+        "cycle_key": key, "period": "2026-11-01 to 2026-11-30", "total": "USD 16,884.00",
+        "pdf_url": "https://example.invalid/invoice.pdf", "unread": "none"})
+
+    # Too late for another line; the PDF is what is being asked about now.
+    with pytest.raises(Refusal, match="waiting for its PDF"):
+        tools.add_line(key, "Hotel", "230.50")
+    (waiting,) = tools.open()["open_invoices"]
+    assert waiting["waiting_for"] == "the PDF to be approved"
+    assert waiting["pdf_url"] == "https://example.invalid/invoice.pdf"
+    tools.approve_pdf(key)
+
+    # Pass 3: gate ② closes, the payment mails are found, the agent is told it is done.
+    third = a_pass()
+    assert third.status is Status.COMPLETE
+    assert third.advanced[0] == "invoice_approved"
+    assert [route for route, _ in agent.told] == ["invoice-figures", "invoice-pdf",
+                                                  "invoice-closed"]
+    assert agent.told[2][1]["cycle_key"] == key
+    nothing = tools.open()
+    assert nothing["open_invoices"] == [] and nothing["not_waiting_on_the_owner"] == []
+    # The agent recorded answers and nothing else; every milestone is the reconciler's.
+    assert [row.kind for row in desk.rows] == ["line_added", "figures_approved", "pdf_approved"]
 
 
-def test_the_second_gate_reading_the_same_thread_does_not_bill_the_expense_twice():
-    """Both gates are reply gates, so gate ②'s milestone carries the same `thread_replies`.
-    Only `manual_lines` reads them, and it names WHICH stage's — but the cost of getting that
-    wrong is an invoice that silently overcharges, so it is asserted rather than assumed."""
+def test_a_cycle_completed_by_mail_is_left_alone_by_the_new_definition():
+    """Every cycle before 2026-12-31 was approved by mail and recorded two archive stages the
+    process no longer has. Dropping a stage must not re-open them, and no stage may have been
+    renamed — a stage a completed cycle never recorded is ready, and would be run on all of
+    them: the figures posted again, the invoice rendered again."""
     definition = _definition()
-    cycle = Cycle(key="dh_invoice_2026_012", process="dreamhost_invoice", user_id="rods",
-                  opened_at=1796113405,
-                  context={"invoice_number": 12,
-                           "worked_period": {"start": "2026-11-01", "end": "2026-11-30"}})
-    pdf = _Pdf()
-    reconcile(definition, cycle, {}, RealWorld(
-        definition,
-        sink=DryRunMilestones(definition),
-        services=Services(mailer=_Mailbox(), pdf=pdf, labels=_Labels(), agent=_Agent()),
-        finders={"gmail": _Replies(), "classify": _Replies()},
-    ))
+    cycle = Cycle(key="dh_invoice_2026_011", process="dreamhost_invoice", user_id="rods",
+                  opened_at=1793000000, context={"invoice_number": 11})
+    as_recorded_then = [
+        "computed_lines", "approval_requested", "data_approved", "manual_lines",
+        "total_computed", "invoice_generated", "invoice_emailed", "invoice_approved",
+        "payment_submitted", "payment_processed", "completion_announced",
+        "approval_mail_archived", "payment_submitted_mail_archived",
+        "payment_processed_mail_archived", "invoice_mail_archived"]
+    done = {name: Milestone(name, 1793000000 + i, {}) for i, name in enumerate(as_recorded_then)}
+    agent = _Agent()
+    world = RealWorld(definition, sink=DryRunMilestones(definition),
+                      services=Services(pdf=_Pdf(), labels=_Labels(), agent=agent), finders={})
 
-    flights = [i for i in pdf.data["items"] if i["name"] == "Flight to Zurich"]
-    assert len(flights) == 1
+    outcome = reconcile(definition, cycle, done, world)
+
+    assert outcome.status is Status.COMPLETE and outcome.advanced == []
+    assert agent.told == []

@@ -7,7 +7,7 @@ the first cycle of a new process reviewable, and what keeps the runner swappable
 The wiring lives in `app.py`; this is argparse and printing. `flow.py` is the same shape for
 Prefect, and neither knows the other exists.
 
-    # See exactly what July's approval mail would say — writes nothing, sends nothing
+    # See exactly what July's figures message would say — writes nothing, sends nothing
     python -m reconciler.run open --process dreamhost_invoice --seq 7 \\
         --period 2026-07-01:2026-07-31 --dry-run
 
@@ -42,8 +42,7 @@ logger = logging.getLogger("reconciler.run")
 
 
 def _options(args) -> RunOptions:
-    return RunOptions(dry_run=args.dry_run, mail_to_file=args.mail_to_file,
-                      processes_dir=args.processes_dir)
+    return RunOptions(dry_run=args.dry_run, processes_dir=args.processes_dir)
 
 
 def _period(raw: str | None) -> dict | None:
@@ -159,9 +158,7 @@ def main(argv=None) -> int:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--processes-dir", type=pathlib.Path, default=DEFAULT_PROCESSES_DIR)
     common.add_argument("--dry-run", action="store_true",
-                        help="write no events and send no mail; print what would happen")
-    common.add_argument("--mail-to-file", metavar="PATH",
-                        help="write the rendered HTML mail here instead of sending it")
+                        help="write no events and tell the agent nothing; print what would happen")
     common.add_argument("-v", "--verbose", action="store_true")
 
     parser = argparse.ArgumentParser(prog="reconciler.run", description=__doc__)

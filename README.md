@@ -55,9 +55,23 @@ reconciler sweep-tasks [--dry-run]
 `--dry-run` writes nothing and sends nothing, and prints exactly what would have happened. It is
 the intended way to read a process's current state.
 
-State lives in MySQL (`migrations/*.sql`, applied in order — three tables, no framework). A Postgres
+State lives in MySQL (`migrations/*.sql`, applied in order by `scripts/mysql_migrate.py` — four
+tables, no framework). A Postgres
 adapter is also present; the two are interchangeable behind one `Store` seam, selected by
 `RECONCILER_STORE`.
+
+## The invoice asks in a topic, and the answer comes back through a tool
+
+The DreamHost invoice asks the owner two things — are these figures right, is this PDF right —
+and sends no mail to do it. Each question is posted to one of the agent's webhook routes
+(`invoice-figures`, `invoice-pdf`), which deliver a fixed template into the invoice's own
+Telegram topic: an amount the system computed is never composed by the agent. The owner then
+answers the agent in plain words. The agent records each answer through the invoice tools — a
+line added, a line withdrawn, the figures approved, the PDF approved — as one row in the
+append-only `owner_answers` table (`migrations/002_owner_answers.sql`). On its next pass the
+reconciler finds the recorded approval (`source: owner_answer`), records the stage itself,
+stamped with the answer's time, and carries on. Every write names a `cycle_key` and is refused
+unless that cycle is waiting at that gate, which is what keeps two open invoices apart.
 
 ## Observation is separate from action
 
@@ -75,7 +89,7 @@ Producer renders it here, consumer verifies its copy.
 | :-- | :-- |
 | `processes/` | the definitions — data, not code |
 | `src/reconciler/core.py` | `Cycle`, `Milestone`, and the ports. Imports nothing |
-| `src/reconciler/adapters/` | the outside world: MySQL, Postgres, Gmail, mail, LLM, PDF |
+| `src/reconciler/adapters/` | the outside world: MySQL, Postgres, Gmail, the agent's webhook, LLM, PDF |
 | `src/reconciler/actions/` | what an `act` stage can do |
 | `src/reconciler/controllers/` | the operator: one Kopf controller per kind, listed in `entrypoint.py` |
 | `src/reconciler/agent_tools/` | the agent-tools service: what the agent may call, listed in `entrypoint.py` |
@@ -114,11 +128,12 @@ The whole checklist, with the cleaning timesheet as the worked example:
    *`controllers/cleaning_timesheet.py`, `deploy/crds/cleaningtimesheet.yml`,
    `deploy/operator/cleaningtimesheet-home.yml`.*
 3. **If the agent acts for it:** a tools module and a line in `agent_tools/entrypoint.py`.
-   *`agent_tools/cleaning_timesheet.py`.*
+   *`agent_tools/cleaning_timesheet.py`, `agent_tools/invoice.py`.*
 4. **Its secrets:** keys in Doppler (`kafka-aiven-credentials/reconciler`). The operator gets
    them by `envFrom` with no manifest change; the tools pod gets **one `secretKeyRef`
    each, `optional: true`,** in `deploy/operator/agent-tools.yml` — by name because it is the
-   one pod the internet can reach, optional so a missing key cannot stop the other services. *`GOOGLE_SHEETS_SA_JSON`, `CLEANING_SPREADSHEET_ID`.*
+   one pod the internet can reach, optional so a missing key cannot stop the other services. *`GOOGLE_SHEETS_SA_JSON`,
+   `CLEANING_SPREADSHEET_ID`, `AGENT_TOOLS_MYSQL_DATABASE_URL`.*
 5. **If it asks the owner something:** one route entry with its prompt in `infra-automation`'s
    `hermes_webhook_routes`, and one AWX run. This is the only step outside this repo.
    *The `cleaning-hours` route, and the two `cleaning-pay-*` routes.*
@@ -154,6 +169,12 @@ for the modules that exist; a new module should arrive with the same.
   between calls.
 - **Import the rule; never a controller, never the reader** (`mcp_server.py`, which stays
   read-only by construction), never the server.
+- **If it writes to MySQL, it has its own user and its own DSN**, never the operator's
+  (`MYSQL_DATABASE_URL` can rewrite every milestone). The invoice's user holds SELECT and
+  INSERT, no UPDATE or DELETE. DreamHost grants per database, not per table, so that INSERT
+  reaches every table: the user cannot change or remove a recorded row, but the database would
+  let it insert a milestone. The code is what does not — a tool never writes a milestone, it
+  records what the owner said, and the reconciler decides what that means on its next pass.
 - **If it needs the operator's object** (work days, the start date), mount that object as a file —
   a `configMapGenerator` entry in `deploy/kustomization.yml` over the same YAML the operator
   applies — rather than reading the Kubernetes API. The pod has no service-account token.

@@ -20,7 +20,9 @@ import re
 import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-MIGRATION = ROOT / "migrations" / "001_initial_schema.sql"
+MIGRATIONS = ROOT / "migrations"
+MIGRATION = MIGRATIONS / "001_initial_schema.sql"
+OWNER_ANSWERS = MIGRATIONS / "002_owner_answers.sql"
 
 _spec = importlib.util.spec_from_file_location("mysql_migrate", ROOT / "scripts" / "mysql_migrate.py")
 migrate = importlib.util.module_from_spec(_spec)
@@ -98,13 +100,14 @@ def schema_columns() -> dict[str, set[str]]:
     installs four packages.
     """
     tables: dict[str, set[str]] = {}
-    for statement in migrate.statements(MIGRATION.read_text()):
-        name = re.search(r"CREATE TABLE (\w+)", statement, re.I).group(1)
-        tables[name] = {
-            m.group(1) for m in re.finditer(
-                r"^\s*(\w+)\s+(?:VARCHAR|BIGINT|JSON|TEXT|CHAR)\b",
-                statement, re.I | re.M)
-        }
+    for path in sorted(MIGRATIONS.glob("*.sql")):
+        for statement in migrate.statements(path.read_text()):
+            name = re.search(r"CREATE TABLE (\w+)", statement, re.I).group(1)
+            tables[name] = {
+                m.group(1) for m in re.finditer(
+                    r"^\s*(\w+)\s+(?:VARCHAR|BIGINT|JSON|TEXT|CHAR|DECIMAL)\b",
+                    statement, re.I | re.M)
+            }
     return tables
 
 
@@ -113,6 +116,8 @@ def schema_columns() -> dict[str, set[str]]:
     ("milestones", {"cycle_key", "stage", "occurred_at", "payload"}),
     ("tasks", {"upstream_id", "user_id", "label", "subject", "from_name",
                "from_address", "opened_at", "closed_at", "closed_via"}),
+    ("owner_answers", {"id", "cycle_key", "kind", "recorded_at", "description", "amount",
+                       "withdraws"}),
 ])
 def test_the_schema_defines_the_columns_it_is_meant_to(table, expected):
     assert schema_columns()[table] == expected
@@ -138,3 +143,38 @@ def test_every_column_the_adapter_selects_exists_in_the_schema(sql_const, table)
 
     unknown = columns - schema_columns()[table]
     assert not unknown, f"{sql_const} uses {unknown}, absent from `{table}`"
+
+
+# --- 002: the owner's answers ------------------------------------------------------------------
+
+def test_the_owner_answers_migration_is_one_create_table():
+    stmts = migrate.statements(OWNER_ANSWERS.read_text())
+    assert len(stmts) == 1
+    assert stmts[0].upper().startswith("CREATE TABLE OWNER_ANSWERS")
+
+
+def test_the_owner_answers_adapter_reads_and_writes_only_columns_that_exist():
+    from reconciler.adapters import owner_answers as answers_adapter
+
+    known = schema_columns()["owner_answers"]
+    selected = answers_adapter._ANSWERS_SQL.split("FROM")[0].replace("SELECT", "")
+    assert {c.strip() for c in selected.split(",")} == known
+    inserted = re.search(r"INSERT INTO owner_answers \(([^)]*)\)",
+                         answers_adapter._ADD_ANSWER_SQL).group(1)
+    # Every column but `id`, which the server assigns.
+    assert {c.strip() for c in inserted.split(",")} == known - {"id"}
+
+
+def test_the_owner_answers_adapter_never_updates_or_deletes():
+    """The table is append-only, and the service that writes it holds SELECT and INSERT and no
+    more: a statement here that needed UPDATE or DELETE would fail in production, on the
+    owner's yes.
+
+    And the one INSERT must be the one into `owner_answers`. That user's INSERT covers the whole
+    database (DreamHost grants per database), `milestones` included, so this module's text is
+    the only thing between the internet-facing pod and a milestone it wrote itself."""
+    source = (ROOT / "src/reconciler/adapters/owner_answers.py").read_text()
+    statements = re.findall(r'"""\s*\n\s*(SELECT|INSERT|UPDATE|DELETE|REPLACE)\b', source)
+    assert set(statements) == {"INSERT", "SELECT"}
+    assert "ON DUPLICATE KEY" not in source
+    assert re.findall(r"INSERT INTO (\w+)", source) == ["owner_answers"]

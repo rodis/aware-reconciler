@@ -371,7 +371,9 @@ def test_serve_handles_initialize_list_and_both_tools():
     )
     assert [r["id"] for r in replies] == [1, 2, 3, 4]
     assert replies[0]["result"]["serverInfo"]["name"] == "reconciler-agent-tools"
-    assert len(replies[1]["result"]["tools"]) == 3
+    # The service's one list: the cleaning tools first, then every other service's.
+    assert [t["name"] for t in replies[1]["result"]["tools"]][:3] == [
+        "get_cleaning_timesheet", "record_cleaning_hours", "record_cleaning_payment"]
     assert json.loads(replies[2]["result"]["content"][0]["text"])["outstanding"]
     assert "isError" not in replies[3]["result"]
     assert json.loads(replies[3]["result"]["content"][0]["text"]) == {

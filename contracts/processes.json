@@ -50,7 +50,7 @@
           "after": [
             "approval_requested"
           ],
-          "detail": "gmail",
+          "detail": "owner_answer",
           "event": "dreamhost_invoice_data_approved"
         },
         {
@@ -60,7 +60,7 @@
           "after": [
             "data_approved"
           ],
-          "detail": "lines.from_reply",
+          "detail": "lines.from_answers",
           "event": "dreamhost_invoice_manual_lines"
         },
         {
@@ -100,7 +100,7 @@
           "after": [
             "invoice_emailed"
           ],
-          "detail": "gmail",
+          "detail": "owner_answer",
           "event": "dreamhost_invoice_invoice_approved"
         },
         {
@@ -134,16 +134,6 @@
           "event": "dreamhost_invoice_completion_announced"
         },
         {
-          "name": "approval_mail_archived",
-          "label": "Approval mail archived",
-          "kind": "act",
-          "after": [
-            "data_approved"
-          ],
-          "detail": "gmail.archive",
-          "event": "dreamhost_invoice_approval_mail_archived"
-        },
-        {
           "name": "payment_submitted_mail_archived",
           "label": "Payment submitted mail archived",
           "kind": "act",
@@ -162,16 +152,6 @@
           ],
           "detail": "gmail.archive",
           "event": "dreamhost_invoice_payment_processed_mail_archived"
-        },
-        {
-          "name": "invoice_mail_archived",
-          "label": "Invoice mail archived",
-          "kind": "act",
-          "after": [
-            "payment_processed"
-          ],
-          "detail": "gmail.archive",
-          "event": "dreamhost_invoice_invoice_mail_archived"
         }
       ],
       "void_event": "dreamhost_invoice_cycle_voided"

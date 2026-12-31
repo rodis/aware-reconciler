@@ -22,15 +22,11 @@ logger = logging.getLogger("reconciler.actions")
 _REGISTRY: dict[str, "Action"] = {}
 
 
-# `ExtrasSource` lived here until 2026-12-08 — a port kept open while ADR 0012's open question
-# 8 ("where do manual lines live?") was unsettled. The answer turned out to need no port at
-# all: they live in the mail that approves the draft, so `lines.from_reply` reads them off a
-# milestone the finder already recorded. A port with one never-wired implementation is the
-# smell `finder.NeonEvents` carries a warning about; this one is removed rather than left.
-
-
-class Mailer(Protocol):
-    def send(self, *, subject: str, html: str, text: str) -> None: ...
+# Two ports lived here and are gone. `ExtrasSource` (until 2026-12-08) was kept open while ADR
+# 0012's open question 8 ("where do manual lines live?") was unsettled; `Mailer` (until
+# 2026-12-31) sent the owner the two mails the invoice asked its questions with. The lines are
+# now recorded by the agent and the questions are posted to the agent's routes, so neither has
+# an implementation left to be a port for.
 
 
 class PdfRenderer(Protocol):
@@ -44,10 +40,12 @@ class LabelRemover(Protocol):
 class AgentChannel(Protocol):
     """The reconciler's one outbound word to its counterparty.
 
-    Not `Mailer` under another name, and the difference is the whole second amendment: a mailer
-    is handed prose to deliver, this is handed a FACT. `body` names a cycle and a stage; the
-    agent composes. Nothing here returns a value — the agent answers the human in chat, and
-    whatever is decided comes back as a recorded outcome a later pass finds.
+    `route` names one of the agent's webhook routes and `body` is what that route is sent.
+    Usually a FACT — a cycle and a stage, and the agent composes (`agent.notify`). The
+    invoice's two questions send formatted figures to routes that deliver a fixed template
+    with no model run (`actions/notify.py`). Nothing here returns a value — the agent answers
+    the human in chat, and whatever is decided comes back as a recorded answer a later pass
+    finds.
     """
 
     def notify(self, *, route: str, body: dict) -> None: ...
@@ -57,7 +55,6 @@ class AgentChannel(Protocol):
 class Services:
     """Ports the impure actions need. Optional so a pure action needs none of them wired."""
 
-    mailer: Mailer | None = None
     pdf: PdfRenderer | None = None
     labels: LabelRemover | None = None
     agent: AgentChannel | None = None

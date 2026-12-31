@@ -1,32 +1,37 @@
-"""Tests for the approval mail and the milestone wire contract (ADR 0012).
+"""Tests for the invoice's two questions and the milestone wire contract (ADR 0012).
 
-The approval mail is the one place a human meets the process, and the wire body is what makes
-a milestone routable, attributable and non-colliding. Both are worth pinning exactly.
+The two questions are the one place a human meets the process, and since 2026-12-31 they are
+posted to the agent's topic routes instead of mailed. The body of each is a contract with
+`infra-automation`'s route templates, and the wire body is what makes a milestone routable,
+attributable and non-colliding. All three are worth pinning exactly.
 """
 
-import json
+import pathlib
 
 import pytest
 
+from reconciler import actions
 from reconciler.actions import ActionContext, Services, build_action
-from reconciler.actions.lines import EXPENSES_EXAMPLE
-from reconciler.actions.notify import render_approval
+from reconciler.actions.notify import figures_body
 from reconciler.adapters.gateway import DryRunMilestones, milestone_body
 from reconciler.core import Cycle, Milestone
 from reconciler.definition import ProcessDefinition, load_definitions
 from reconciler.world import NotYetImplemented, RealWorld
 
-import pathlib
-
 PROCESSES_DIR = pathlib.Path(__file__).resolve().parents[1] / "processes"
 
+FIGURES = {"route": "invoice-figures", "currency": "USD"}
+PDF = {"route": "invoice-pdf", "currency": "USD"}
 
-class Recorder:
+
+class Agent:
+    """The fake agent channel: keeps what it was told, sends nothing."""
+
     def __init__(self):
-        self.sent = []
+        self.told = []
 
-    def send(self, *, subject, html, text):
-        self.sent.append({"subject": subject, "html": html, "text": text})
+    def notify(self, *, route, body):
+        self.told.append((route, body))
 
 
 def _cycle(**context):
@@ -34,119 +39,135 @@ def _cycle(**context):
                  user_id="rods", opened_at=1000, context=context)
 
 
-def _july_ctx(services=None):
-    cycle = _cycle(invoice_number=7,
-                   worked_period={"start": "2026-07-01", "end": "2026-07-31"})
-    milestones = {"computed_lines": Milestone("computed_lines", 1010, {"lines": [
-        {"description": "Consulting, July 2026 — 23 days (184h)",
-         "amount": "18400", "kind": "worked_days"}]})}
-    return ActionContext(cycle=cycle, milestones=milestones, config={},
-                         services=services or Services())
+JULY = {"start": "2026-07-01", "end": "2026-07-31"}
+WORKED = {"lines": [{"description": "Consulting, July 2026 — 23 days (184h)",
+                     "amount": "18400", "kind": "worked_days"}]}
 
 
-# --- rendering ---------------------------------------------------------------------------
-
-def test_the_subject_names_the_invoice_and_asks_for_a_decision():
-    subject, _, _ = render_approval(_july_ctx())
-    assert subject == "Invoice 7 — please check and approve"
-
-
-def test_the_body_shows_the_period_lines_and_subtotal():
-    _, html, text = render_approval(_july_ctx())
-    for fragment in ("2026-07-01", "2026-07-31", "Consulting, July 2026", "18,400.00"):
-        assert fragment in text
-        assert fragment in html
+def _july_ctx(agent=None, config=FIGURES, milestones=None):
+    return ActionContext(
+        cycle=_cycle(invoice_number=7, worked_period=JULY),
+        milestones=milestones or {"computed_lines": Milestone("computed_lines", 1010, WORKED)},
+        config=config, services=Services(agent=agent))
 
 
-def test_the_body_states_the_ordering_contract():
-    """Replies sent before the "yes" are read and later ones are not, so the mail says so —
-    the ordering is the one thing a reader cannot infer from the format."""
-    _, html, text = render_approval(_july_ctx())
-    assert "Add your expenses, then approve." in text
-    assert "Add your expenses, then approve." in html
-    assert "more than once" in text
-    assert "more than once" in html
-
-
-def test_the_mail_prints_the_parsers_own_format_so_the_two_cannot_drift():
-    """`notify` must not re-type the format. An instruction that drifts from the mechanism it
-    describes is worse than no instruction — the rule `approve_hint` already states."""
-    _, html, text = render_approval(_july_ctx())
-    for row in EXPENSES_EXAMPLE.splitlines():
-        assert row in text
-        assert row in html
-
-
-def test_the_pdf_mail_names_expense_rows_that_could_not_be_read():
-    """The dropped row has to surface where the figures are being checked; `lines.from_reply`
-    deliberately does not raise."""
-    recorder = Recorder()
-    milestones = {
-        "manual_lines": Milestone("manual_lines", 1, {
-            "lines": [], "problems": [{"row": "Taxi | 1,234", "reason": "ambiguous"}]}),
-        "total_computed": Milestone("total_computed", 2, {"total": "16464.00"}),
+def _rendered(**extra):
+    return {
+        "computed_lines": Milestone("computed_lines", 1010, WORKED),
+        "manual_lines": Milestone("manual_lines", 1030, {"lines": [
+            {"description": "Train", "amount": "45.20", "kind": "manual"}], **extra}),
+        "total_computed": Milestone("total_computed", 1040, {"total": "18445.20"}),
+        "invoice_generated": Milestone("invoice_generated", 1050, {
+            "invoice_number": "07-2026", "file": "https://craftmypdf.example/x.pdf"}),
     }
-    build_action("notify.invoice_ready")(ActionContext(
-        cycle=_cycle(invoice_number=12), milestones=milestones,
-        config={"currency": "USD"}, services=Services(mailer=recorder)))
-
-    assert "could not be read" in recorder.sent[0]["text"]
-    assert "Taxi | 1,234" in recorder.sent[0]["html"]
 
 
-def test_the_pdf_mail_says_nothing_when_every_row_was_read():
-    recorder = Recorder()
-    milestones = {"total_computed": Milestone("total_computed", 2, {"total": "16464.00"})}
-    build_action("notify.invoice_ready")(ActionContext(
-        cycle=_cycle(invoice_number=12), milestones=milestones,
-        config={"currency": "USD"}, services=Services(mailer=recorder)))
+# --- the figures: `invoice-figures` ----------------------------------------------------------
 
-    assert "could not be read" not in recorder.sent[0]["text"]
-
-
-def test_a_bonus_invoice_renders_without_computed_lines():
-    ctx = ActionContext(cycle=_cycle(invoice_number=8), milestones={}, config={},
-                        services=Services())
-    _, html, text = render_approval(ctx)
-    assert "No worked period" in text
-    assert "every line on this invoice will be one you add" in html
-    assert "0.00" in text            # a subtotal of nothing is still a subtotal
+def test_the_figures_body_is_exactly_the_contract():
+    """The four fields `infra-automation`'s template uses, as formatted strings."""
+    assert figures_body(_july_ctx()) == {
+        "cycle_key": "dh_invoice_2026_007",
+        "period": "2026-07-01 to 2026-07-31",
+        "lines": "Consulting, July 2026 — 23 days (184h): USD 18,400.00",
+        "subtotal": "USD 18,400.00",
+    }
 
 
-def test_descriptions_are_html_escaped():
-    cycle = _cycle(invoice_number=9)
-    milestones = {"manual_lines": Milestone("manual_lines", 1, {"lines": [
-        {"description": "<script>alert(1)</script>", "amount": "1.00", "kind": "manual"}]})}
-    _, html, _ = render_approval(
-        ActionContext(cycle=cycle, milestones=milestones, config={}, services=Services()))
-    assert "<script>" not in html
-    assert "&lt;script&gt;" in html
+def test_the_lines_are_one_per_row():
+    ctx = _july_ctx(milestones={"computed_lines": Milestone("computed_lines", 1010, {"lines": [
+        {"description": "Consulting", "amount": "18400", "kind": "worked_days"},
+        {"description": "On call", "amount": "1234.5", "kind": "worked_days"}]})})
+    body = figures_body(ctx)
+    assert body["lines"].split("\n") == ["Consulting: USD 18,400.00", "On call: USD 1,234.50"]
+    assert body["subtotal"] == "USD 19,634.50"
 
 
-def test_the_hint_is_configurable():
-    ctx = _july_ctx()
-    ctx = ActionContext(cycle=ctx.cycle, milestones=ctx.milestones,
-                        config={"extras_hint": "Add rows at https://example/extras."},
-                        services=Services())
-    _, _, text = render_approval(ctx)
-    assert "https://example/extras" in text
+def test_a_bonus_invoice_posts_no_empty_field():
+    """A template cannot branch, so nothing may arrive empty: no period and no computed line
+    are both said in words."""
+    ctx = ActionContext(cycle=_cycle(invoice_number=13),
+                        milestones={"computed_lines": Milestone("computed_lines", 1, {"lines": []})},
+                        config=FIGURES, services=Services())
+    body = figures_body(ctx)
+    assert all(isinstance(v, str) and v.strip() for v in body.values())
+    assert body["period"].startswith("no worked period")
+    assert "nothing computed" in body["lines"]
+    assert body["subtotal"] == "USD 0.00"
 
 
-# --- the action ---------------------------------------------------------------------------
+def test_the_figures_are_posted_to_their_route_and_what_was_asked_is_recorded():
+    agent = Agent()
+    result = build_action("notify.approval_request")(_july_ctx(agent))
 
-def test_sending_records_what_was_asked_not_merely_that_it_was():
-    recorder = Recorder()
-    result = build_action("notify.approval_request")(_july_ctx(Services(mailer=recorder)))
-
-    assert len(recorder.sent) == 1
-    assert result["subject"] == "Invoice 7 — please check and approve"
-    # A reader of the milestone should see the figures the human approved against.
-    assert result["requested_lines"][0]["amount"] == "18400"
+    assert agent.told == [("invoice-figures", figures_body(_july_ctx()))]
+    assert result == {"route": "invoice-figures", "delivered": True, "currency": "USD",
+                      "subtotal": "18400", "requested_lines": WORKED["lines"]}
+    # NOT under `lines`: `compute.total` sums every `lines` it finds.
+    assert "lines" not in result
 
 
-def test_a_missing_mailer_is_loud():
-    with pytest.raises(RuntimeError, match="needs a mailer"):
+def test_asking_with_no_agent_wired_is_loud_and_records_nothing():
+    with pytest.raises(RuntimeError, match="no agent channel"):
         build_action("notify.approval_request")(_july_ctx())
+    with pytest.raises(RuntimeError, match="no agent channel"):
+        build_action("notify.invoice_ready")(_july_ctx(config=PDF, milestones=_rendered()))
+
+
+def test_asking_needs_a_route():
+    with pytest.raises(ValueError, match="route"):
+        build_action("notify.approval_request")(_july_ctx(Agent(), config={"currency": "USD"}))
+
+
+# --- the PDF: `invoice-pdf` ------------------------------------------------------------------
+
+def test_the_pdf_body_is_exactly_the_contract():
+    agent = Agent()
+    result = build_action("notify.invoice_ready")(
+        _july_ctx(agent, config=PDF, milestones=_rendered()))
+
+    assert agent.told == [("invoice-pdf", {
+        "cycle_key": "dh_invoice_2026_007",
+        "period": "2026-07-01 to 2026-07-31",
+        "total": "USD 18,445.20",
+        "pdf_url": "https://craftmypdf.example/x.pdf",
+        "unread": "none",
+    })]
+    assert result == {"route": "invoice-pdf", "delivered": True, "currency": "USD",
+                      "total": "18445.20", "pdf_url": "https://craftmypdf.example/x.pdf"}
+
+
+def test_rows_a_producer_could_not_read_are_named_in_the_pdf_message():
+    agent = Agent()
+    build_action("notify.invoice_ready")(_july_ctx(agent, config=PDF, milestones=_rendered(
+        problems=[{"row": "Taxi | 1,234", "reason": "ambiguous"}])))
+    unread = agent.told[0][1]["unread"]
+    assert unread.startswith("1 row(s) could not be read and are NOT on this invoice")
+    assert "Taxi | 1,234" in unread and "ambiguous" in unread
+
+
+@pytest.mark.parametrize("missing", ["total_computed", "invoice_generated"])
+def test_a_pdf_with_no_link_or_no_total_is_never_put_to_the_owner(missing):
+    milestones = _rendered()
+    del milestones[missing]
+    agent = Agent()
+    with pytest.raises(RuntimeError, match="refusing to ask"):
+        build_action("notify.invoice_ready")(_july_ctx(agent, config=PDF, milestones=milestones))
+    assert agent.told == []
+
+
+# --- no mail ---------------------------------------------------------------------------------
+
+def test_the_process_tier_has_no_mail_port_left():
+    """The invoice was the only thing that mailed the owner. Nothing does now: there is no
+    mailer in `Services`, no mail adapter, and no option that picks one."""
+    from reconciler import app
+
+    assert "mailer" not in Services.__dataclass_fields__
+    assert not hasattr(actions, "Mailer")
+    assert not (pathlib.Path(actions.__file__).parents[1] / "adapters" / "mail.py").exists()
+    assert not hasattr(app, "mailer_for")
+    assert "mail_to_file" not in app.RunOptions.__dataclass_fields__
 
 
 # --- the wire contract --------------------------------------------------------------------
@@ -210,79 +231,7 @@ def test_reaching_an_unbuilt_await_is_loud_not_silent():
     world = RealWorld(definition, sink=DryRunMilestones(definition), services=Services())
 
     with pytest.raises(NotYetImplemented, match="no finder is wired"):
-        world.find({"source": "gmail"}, _cycle(), 0, {})
-
-
-# --- the n8n mail relay ---------------------------------------------------------------------
-
-def test_the_relay_posts_a_composed_message_with_its_token(monkeypatch):
-    """n8n only transmits: every byte of the message is composed here and passed through."""
-    import urllib.request
-
-    from reconciler.adapters.mail import N8nRelayMailer
-
-    seen = {}
-
-    class FakeResponse:
-        status = 200
-        def __enter__(self): return self
-        def __exit__(self, *a): return False
-
-    def fake_urlopen(request, timeout=None):
-        seen["url"] = request.full_url
-        seen["headers"] = dict(request.headers)
-        seen["body"] = json.loads(request.data)
-        return FakeResponse()
-
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
-
-    N8nRelayMailer(url="https://n8n.example/webhook/abc", token="s3cret",
-                   recipient="me@example.com", sender="Invoices <bot@example.com>").send(
-        subject="Invoice 7", html="<p>hi</p>", text="hi")
-
-    assert seen["url"] == "https://n8n.example/webhook/abc"
-    assert seen["headers"]["X-relay-token"] == "s3cret"      # urllib title-cases header names
-    assert seen["body"] == {
-        "to": "me@example.com", "subject": "Invoice 7",
-        "html": "<p>hi</p>", "text": "hi", "from": "Invoices <bot@example.com>",
-    }
-
-
-def test_a_rejected_relay_call_raises_rather_than_stalling(monkeypatch):
-    """The relay responds only AFTER its send node, so a failure here is a mail that did not
-    go out. Swallowing it would leave the process at a gate nobody is watching."""
-    import urllib.error
-    import urllib.request
-
-    from reconciler.adapters.mail import N8nRelayMailer
-
-    def fake_urlopen(request, timeout=None):
-        raise urllib.error.HTTPError(request.full_url, 403, "Forbidden", {}, None)
-
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
-
-    with pytest.raises(RuntimeError, match="403"):
-        N8nRelayMailer(url="https://n8n.example/webhook/abc", token="wrong",
-                       recipient="me@example.com").send(subject="x", html="", text="")
-
-
-def test_the_mail_tells_you_to_reply_yes_not_to_label():
-    """The gate is closed by replying "yes". An instruction to apply a label would name a
-    mechanism that no longer exists — worse than saying nothing, because it looks actionable."""
-    _, html, text = render_approval(_july_ctx())
-    assert 'reply "yes"' in text
-    assert "reply &quot;yes&quot;" in html
-    assert "label" not in text.lower()
-    assert "label" not in html.lower()
-
-
-def test_the_approve_instruction_follows_the_configured_label():
-    ctx = _july_ctx()
-    ctx = ActionContext(cycle=ctx.cycle, milestones=ctx.milestones,
-                        config={"approve_hint": "Apply the Approved label."},
-                        services=Services())
-    _, _, text = render_approval(ctx)
-    assert "Apply the Approved label." in text
+        world.find({"source": "owner_answer"}, _cycle(), 0, {})
 
 
 def test_an_unbuilt_action_stops_cleanly_rather_than_crashing():

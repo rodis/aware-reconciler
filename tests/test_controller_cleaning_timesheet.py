@@ -48,17 +48,11 @@ def run(spec, book, *, dry_run, now):
 
 @pytest.fixture
 def ports(monkeypatch):
-    """A wired agent, so a non-dry pass can run with no environment — and a mail port that
-    blows up if anything so much as asks for it: this service sends no mail."""
-    agent, asked_for = FakeAgent(), []
-
-    def no_mail(options):
-        asked_for.append(options)
-        raise AssertionError("the cleaning timesheet constructed a mail port")
-
+    """A wired agent, so a non-dry pass can run with no environment. There is no mail port to
+    guard against any more: the tier has none (see `test_reconciler_notify`)."""
+    agent = FakeAgent()
     monkeypatch.setattr(app, "agent_for", lambda options: agent)
-    monkeypatch.setattr(app, "mailer_for", no_mail)
-    return agent, asked_for
+    return agent, []
 
 
 # --- the composition ------------------------------------------------------------------------
@@ -119,6 +113,7 @@ def test_no_mail_port_is_constructed_and_a_missing_mail_transport_fails_nothing(
     assert not hasattr(timesheet, "Mailer") and not hasattr(timesheet, "recap_mail")
     source = inspect.getsource(app.cleaning_timesheet)
     assert "mailer_for" not in source and "Mailer" not in source
+    assert not hasattr(app, "mailer_for")
 
 
 def test_the_pass_after_a_recap_asks_about_the_payment_and_a_paid_month_is_left_alone(ports):

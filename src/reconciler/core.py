@@ -81,7 +81,7 @@ class Outcome:
 class World(Protocol):
     """Everything the reconciler needs from outside itself — the seam that keeps `core` pure.
 
-    A real implementation calls SMTP, createmypdf, an LLM and the ingest gateway; a test
+    A real implementation calls the agent's webhook, CraftMyPDF, an LLM and the ingest gateway; a test
     passes a dict-backed fake. Mirrors the `StateStore` port in `inference.runtime.core`.
     """
 

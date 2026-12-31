@@ -163,7 +163,7 @@ def open_and_advance_flow(process: str, seq: int | None = None, period: dict | N
     """Convenience for a manual run: open a cycle and immediately walk it.
 
     Not scheduled. It exists because opening a cycle and then waiting an hour to see whether
-    the approval mail rendered correctly is a poor feedback loop for the *first* cycle of a new
+    the figures message reads correctly is a poor feedback loop for the *first* cycle of a new
     process — which is exactly when you most want to look.
 
     **Every parameter is spelled out, and `**kwargs` is banned here.** Prefect derives a
