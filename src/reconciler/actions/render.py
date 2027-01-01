@@ -49,10 +49,38 @@ def money_str(amount: Decimal, fmt: str = MONEY_FORMAT) -> str:
 
 
 def _cycle_year(ctx: ActionContext) -> int:
+    """The year the invoice NUMBER belongs to — the year in the cycle key, nothing else.
+
+    The sequence is per year and the key is where that year is written: `dh_invoice_2027_001`
+    is invoice 1 of 2027 whatever it bills. It is NOT the year of the worked period: December
+    2026 is invoiced by the first cycle of 2027, and on 2027-01-01 reading the period printed
+    that invoice as `01-2026` — a number 2026 had already used.
+
+    Read back the way `app.sequence_of` reads the sequence: by formatting the process's own
+    template and comparing, so the `str.format` that minted the key is the one that reads it.
+    A key that no nearby year reproduces is an error, not a guess — a plausible wrong number
+    is the worst thing this module can print.
+    """
+    opened = datetime.fromtimestamp(ctx.cycle.opened_at, UTC).year
+    template = ctx.cycle_key_template
+    if not template:
+        # A context built by hand, with no process behind it. Every real pass goes through
+        # `RealWorld`, which always names the template.
+        return opened
+
+    seq = int(ctx.cycle.context["invoice_number"])
+    near = {opened}
     period = ctx.cycle.context.get("worked_period")
     if period:
-        return date.fromisoformat(period["start"]).year
-    return datetime.fromtimestamp(ctx.cycle.opened_at, UTC).year
+        near |= {date.fromisoformat(period[end]).year for end in ("start", "end")}
+    # A cycle is opened in, or right beside, the year it is numbered in; the margin covers a
+    # cycle opened by hand for another year.
+    for year in sorted({y + d for y in near for d in (-1, 0, 1)}, key=lambda y: abs(y - opened)):
+        if template.format(year=year, seq=seq) == ctx.cycle.key:
+            return year
+    raise RuntimeError(
+        f"cycle {ctx.cycle.key}: cannot tell which year invoice number {seq} belongs to — "
+        f"the key does not match {template!r} for any year near {opened}")
 
 
 def _invoice_date(ctx: ActionContext) -> date:

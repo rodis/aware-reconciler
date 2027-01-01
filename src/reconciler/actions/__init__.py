@@ -67,6 +67,9 @@ class ActionContext:
     milestones: dict[str, Milestone]
     config: dict = field(default_factory=dict)      # the stage's own `config:` block
     services: Services = field(default_factory=Services)
+    # The process's `cycle_key` template ("dh_invoice_{year}_{seq:03d}"), so an action that
+    # needs the year a sequence number belongs to reads it from the key that carries it.
+    cycle_key_template: str | None = None
 
 
 Action = Callable[[ActionContext], dict]
