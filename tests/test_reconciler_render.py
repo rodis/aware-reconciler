@@ -26,7 +26,10 @@ def _cycle(**context):
                  opened_at=1786883655, context=base)
 
 
-def _ctx(cycle=None, lines=None, hours=184, services=None, config=None):
+TEMPLATE = "dh_invoice_{year}_{seq:03d}"
+
+
+def _ctx(cycle=None, lines=None, hours=184, services=None, config=None, template=TEMPLATE):
     payload = {"lines": lines if lines is not None else [
         {"description": "Consulting, July 2026", "amount": "18400", "kind": "worked_days"}]}
     if hours is not None:
@@ -34,7 +37,8 @@ def _ctx(cycle=None, lines=None, hours=184, services=None, config=None):
     return ActionContext(cycle=cycle or _cycle(),
                          milestones={"computed_lines": Milestone("computed_lines", 1, payload)},
                          config=config or CONFIG,
-                         services=services or Services())
+                         services=services or Services(),
+                         cycle_key_template=template)
 
 
 # --- the fields the template prints ---------------------------------------------------------
@@ -43,6 +47,66 @@ def test_the_invoice_number_is_zero_padded_and_year_suffixed():
     """Sequence 8 prints as 08-2026. It LOOKS month-shaped, which is how the old design got
     confused — the sequence is per-year, and the format is presentation only."""
     assert build_invoice_data(_ctx())["invoice_number"] == "08-2026"
+
+
+# 2027-01-01 09:00 UTC, when the schedule opens the cycle that bills December.
+JANUARY_FIRST = 1798794000
+
+
+def _december_opened_in_january(key="dh_invoice_2027_001", seq=1, opened_at=JANUARY_FIRST):
+    return Cycle(key=key, process="dreamhost_invoice", user_id="rods", opened_at=opened_at,
+                 context={"invoice_number": seq,
+                          "worked_period": {"start": "2026-12-01", "end": "2026-12-31"}})
+
+
+def test_december_invoiced_in_january_is_numbered_in_the_new_year():
+    """The live bug of 2027-01-01: `dh_invoice_2027_001` printed 01-2026, the year of the
+    worked period. The number belongs to the year in the cycle key; only the DATE and the
+    month are December's."""
+    data = build_invoice_data(_ctx(cycle=_december_opened_in_january()))
+
+    assert data["invoice_number"] == "01-2027"
+    assert data["invoice_date"] == "Thursday, 31 December 2026"
+    assert data["month"] == "December 2026"
+
+
+def test_the_year_is_the_keys_even_when_the_cycle_is_opened_late_or_by_hand():
+    """Not the open date either: a 2026 key opened by hand in January is still a 2026 number."""
+    late = _december_opened_in_january(key="dh_invoice_2026_099", seq=99)
+    assert build_invoice_data(_ctx(cycle=late))["invoice_number"] == "99-2026"
+
+
+def test_a_key_the_template_cannot_reproduce_is_loud():
+    """A plausible wrong number is the worst outcome, so no year is guessed."""
+    odd = _december_opened_in_january(key="dh_invoice_2027_001", seq=2)
+    with pytest.raises(RuntimeError, match="which year"):
+        build_invoice_data(_ctx(cycle=odd))
+
+
+def test_the_real_world_hands_the_action_the_key_template():
+    """The whole path for the live cycle: definition -> RealWorld -> the number rendered."""
+    from pathlib import Path
+
+    from reconciler.definition import load_definitions
+    from reconciler.world import RealWorld
+    processes = Path(__file__).resolve().parents[1] / "processes"
+    definition = next(d for d in load_definitions(processes) if d.name == "dreamhost_invoice")
+    sent = {}
+
+    class Pdf:
+        def render(self, *, template_id, data, output_file=None):
+            sent.update(data=data, output_file=output_file)
+            return LIVE_SHAPE
+
+    world = RealWorld(definition, sink=None, services=Services(pdf=Pdf()))
+    lines = Milestone("computed_lines", 1, {"hours": 184, "lines": [
+        {"description": "Consulting, December 2026", "amount": "18032", "kind": "worked_days"}]})
+    result = world.act("craftmypdf.render", _december_opened_in_january(),
+                       {"computed_lines": lines}, stage="invoice_generated")
+
+    assert result["invoice_number"] == "01-2027"
+    assert sent["data"]["invoice_number"] == "01-2027"
+    assert sent["output_file"] == "Inv. n. 1 - The DreamHost, Inc.pdf"
 
 
 def test_the_invoice_is_dated_to_the_end_of_the_worked_period():

@@ -59,6 +59,7 @@ class RealWorld:
             milestones=milestones,
             config=self._config_for.get(stage, {}),
             services=self._services,
+            cycle_key_template=self._definition.cycle_key,
         )
         try:
             run = build_action(action)
